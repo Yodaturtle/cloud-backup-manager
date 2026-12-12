@@ -76,7 +76,18 @@ type User struct {
 	// ProviderID); name, e-mail and role are then managed there.
 	OIDCSubject string `json:"-"`
 	SSO         bool   `json:"sso"`
+	// OrphanedSince is set for accounts of the identity provider that were
+	// deleted there or no longer match a rule (OrphanReason deleted or
+	// no_mapping); they have no access.
+	OrphanedSince *time.Time `json:"orphaned_since"`
+	OrphanReason  string     `json:"orphan_reason,omitempty"`
 }
+
+// Reasons of an orphaned account.
+const (
+	OrphanDeleted   = "deleted"
+	OrphanNoMapping = "no_mapping"
+)
 
 // ProviderID identifies the configured identity provider in identity_links.
 const ProviderID = "default"
@@ -104,20 +115,23 @@ func (s *Store) DB() *sql.DB { return s.db }
 const selectCols = `u.id, u.username, u.display_name, u.password_hash, u.role, u.enabled, u.theme, u.language,
 	u.must_change_password, u.created_at, u.updated_at, u.last_login_at,
 	(SELECT COUNT(*) FROM passkeys p WHERE p.user_id = u.id), u.email, u.emergency,
-	COALESCE((SELECT l.subject FROM identity_links l WHERE l.user_id = u.id AND l.provider_id = '` + ProviderID + `'), '')`
+	COALESCE((SELECT l.subject FROM identity_links l WHERE l.user_id = u.id AND l.provider_id = '` + ProviderID + `'), ''),
+	u.orphaned_since, u.orphan_reason`
 
 func scan(row interface{ Scan(...any) error }) (*User, error) {
 	var u User
 	var created, updated string
-	var last sql.NullString
+	var last, orphaned sql.NullString
 	if err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.PasswordHash, &u.Role, &u.Enabled, &u.Theme,
-		&u.Language, &u.MustChangePassword, &created, &updated, &last, &u.PasskeyCount, &u.Email, &u.Emergency, &u.OIDCSubject); err != nil {
+		&u.Language, &u.MustChangePassword, &created, &updated, &last, &u.PasskeyCount, &u.Email, &u.Emergency, &u.OIDCSubject,
+		&orphaned, &u.OrphanReason); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
 	u.CreatedAt, u.UpdatedAt, u.LastLoginAt = dbtime.Parse(created), dbtime.Parse(updated), dbtime.ParseNull(last)
+	u.OrphanedSince = dbtime.ParseNull(orphaned)
 	u.SSO = u.OIDCSubject != ""
 	return &u, nil
 }
@@ -438,4 +452,60 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 		return ErrNotFound
 	}
 	return tx.Commit()
+}
+
+// MarkOrphaned marks a linked account as orphaned. The start time is kept
+// while the account stays orphaned; the reason follows the latest finding.
+// It reports whether the account was not orphaned before.
+func (s *Store) MarkOrphaned(ctx context.Context, id, reason string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE users SET orphaned_since = ?, orphan_reason = ? WHERE id = ? AND orphaned_since IS NULL
+		AND EXISTS (SELECT 1 FROM identity_links l WHERE l.user_id = users.id)`, dbtime.Now(), reason, id)
+	if err != nil {
+		return false, err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return true, nil
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE users SET orphan_reason = ? WHERE id = ? AND orphaned_since IS NOT NULL`, reason, id)
+	return false, err
+}
+
+// ClearOrphaned ends the orphaned state (account back in the directory or
+// matching a rule again); the deletion period starts anew next time. It
+// reports whether the account was orphaned.
+func (s *Store) ClearOrphaned(ctx context.Context, id string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE users SET orphaned_since = NULL, orphan_reason = '' WHERE id = ? AND orphaned_since IS NOT NULL`, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// ListLinked returns all accounts linked to the identity provider.
+func (s *Store) ListLinked(ctx context.Context) ([]*User, error) {
+	return s.list(ctx, `SELECT `+selectCols+` FROM users u WHERE EXISTS (SELECT 1 FROM identity_links l WHERE l.user_id = u.id
+		AND l.provider_id = '`+ProviderID+`') ORDER BY u.username`)
+}
+
+// ListOrphaned returns the orphaned accounts, longest orphaned first.
+func (s *Store) ListOrphaned(ctx context.Context) ([]*User, error) {
+	return s.list(ctx, `SELECT `+selectCols+` FROM users u WHERE u.orphaned_since IS NOT NULL ORDER BY u.orphaned_since, u.username`)
+}
+
+func (s *Store) list(ctx context.Context, q string, args ...any) ([]*User, error) {
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*User{}
+	for rows.Next() {
+		u, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
 }

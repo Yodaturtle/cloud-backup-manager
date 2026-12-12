@@ -144,6 +144,11 @@ type SSO struct {
 	// LinkByEmail links an existing local account with the same verified
 	// e-mail address at the first sign-in.
 	LinkByEmail bool `json:"link_by_email"`
+	// OrphanAutoDelete deletes accounts of the identity provider that have
+	// been orphaned (deleted there or without a matching rule) for
+	// OrphanDeleteDays without interruption.
+	OrphanAutoDelete bool `json:"orphan_auto_delete"`
+	OrphanDeleteDays int  `json:"orphan_delete_days"`
 	// Directory reads groups and roles of the identity provider (read only)
 	// for the rule editor and keeps renamed entries assigned by their ID.
 	Directory bool `json:"directory"`
@@ -362,7 +367,7 @@ func Defaults(defaultTimezone string) All {
 }
 
 func defaultSSO() SSO {
-	return SSO{Provider: ProviderKeycloak, ProviderLogout: true, AutoCreate: true, DirectorySyncMinutes: 60,
+	return SSO{Provider: ProviderKeycloak, ProviderLogout: true, AutoCreate: true, DirectorySyncMinutes: 60, OrphanDeleteDays: 30,
 		Scopes: DefaultSSOScopes, ClaimGroups: "groups", ClaimUsername: "preferred_username", ClaimName: "name", ClaimEmail: "email",
 		ClockSkewSeconds: 60, MaxSessionHours: 12, Rules: []SSORule{}}
 }
@@ -935,6 +940,16 @@ func validateSSO(x *SSO, f map[string]string) {
 	}
 	if x.DirectorySyncMinutes < 5 || x.DirectorySyncMinutes > 1440 {
 		f["directory_sync_minutes"] = "5 to 1440 minutes"
+	}
+	if x.OrphanDeleteDays == 0 {
+		x.OrphanDeleteDays = 30
+	}
+	if x.OrphanDeleteDays < 1 || x.OrphanDeleteDays > 3650 {
+		f["orphan_delete_days"] = "1 to 3650 days"
+	}
+	// The directory is available for Keycloak and Entra only.
+	if x.Provider == ProviderGeneric {
+		x.Directory = false
 	}
 	if !x.Directory {
 		x.DirectorySync = false

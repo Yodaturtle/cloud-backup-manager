@@ -28,6 +28,7 @@ import (
 	"cloudbackupmanager/internal/docker"
 	"cloudbackupmanager/internal/engine"
 	"cloudbackupmanager/internal/httpapi"
+	"cloudbackupmanager/internal/identity"
 	"cloudbackupmanager/internal/jobs"
 	"cloudbackupmanager/internal/logging"
 	"cloudbackupmanager/internal/notify"
@@ -215,11 +216,12 @@ func run() error {
 	ssoService := sso.New(st, box, db, log)
 	ssoService.HTTP = guard.Client(15 * time.Second)
 	ssoService.EnvSecret = ssoSecret
+	identityService := identity.New(st, userStore, sessions, priv, rec, ssoService, log)
 
 	handler := httpapi.New(httpapi.Deps{
 		Config: cfg, DB: db, Log: log, Box: box, Settings: st, Users: userStore, Sessions: sessions,
 		Throttle: throttle, Recovery: auth.NewRecoveryCodes(db, box), Passkeys: passkeys, Audit: rec,
-		Servers: srvService, Priv: priv, Engine: eng, Jobs: jobStore, Docker: dockerStore, Notifier: notifier, Keys: keyStore, SSO: ssoService, AuthLog: authLog, Retention: sweeper, Mail: mailer, SchemaVersion: schema, Started: time.Now(), UI: webui.Handler(),
+		Servers: srvService, Priv: priv, Engine: eng, Jobs: jobStore, Docker: dockerStore, Notifier: notifier, Keys: keyStore, SSO: ssoService, Identity: identityService, AuthLog: authLog, Retention: sweeper, Mail: mailer, SchemaVersion: schema, Started: time.Now(), UI: webui.Handler(),
 	})
 
 	srv := &http.Server{
@@ -239,6 +241,7 @@ func run() error {
 	eng.Start(ctx)
 	eng.StartScheduler(ctx)
 	go monitorServers(ctx, log, srvService)
+	identityService.Start(ctx)
 
 	rec.Record(ctx, audit.Event{Action: "system.started", Category: audit.CategorySystem, EntityType: "system",
 		Success: true, Metadata: map[string]any{"version": version.Version, "schema_version": schema}})

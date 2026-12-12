@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { type CSSProperties, useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { classNames } from "../lib/format";
 import { useI18n } from "../lib/i18n";
@@ -167,7 +167,8 @@ export function ActionBar({ actions, label }: { actions: (ActionDef | false | nu
   const normal = overflow.filter((a) => a.variant !== "danger");
   const danger = overflow.filter((a) => a.variant === "danger");
   return (
-    <div className="action-bar" ref={bar} role="toolbar" aria-label={label}>
+    <div className="action-bar" ref={bar} role="toolbar" aria-label={label}
+      style={sizes ? ({ "--action-full": span(sizes.items, sizes.gap) + "px" } as CSSProperties) : undefined}>
       <div className="action-measure" ref={measure} aria-hidden="true">
         {list.map((a) => button(a, true))}
         <button type="button" className="btn btn-secondary action-more" tabIndex={-1}>…</button>

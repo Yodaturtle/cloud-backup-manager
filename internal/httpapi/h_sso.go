@@ -9,13 +9,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"cloudbackupmanager/internal/audit"
 	"cloudbackupmanager/internal/auth"
+	"cloudbackupmanager/internal/identity"
 	"cloudbackupmanager/internal/ids"
 	"cloudbackupmanager/internal/settings"
 	"cloudbackupmanager/internal/sso"
@@ -39,7 +39,8 @@ func (a *API) ssoView(x settings.SSO) map[string]any {
 		"keycloak_server": x.KeycloakServer, "keycloak_realm": x.KeycloakRealm, "entra_tenant": x.EntraTenant, "issuer": x.Issuer,
 		"client_id": x.ClientID, "has_client_secret": x.ClientSecretEnc != "", "client_secret_env": a.sso.EnvSecret != "",
 		"client_secret_expires": x.ClientSecretExpires, "auto_redirect": x.AutoRedirect, "provider_logout": x.ProviderLogout,
-		"auto_create": x.AutoCreate, "link_by_email": x.LinkByEmail, "directory": x.Directory, "directory_sync": x.DirectorySync,
+		"auto_create": x.AutoCreate, "link_by_email": x.LinkByEmail, "orphan_auto_delete": x.OrphanAutoDelete,
+		"orphan_delete_days": x.OrphanDeleteDays, "directory": x.Directory, "directory_sync": x.DirectorySync,
 		"directory_sync_minutes": x.DirectorySyncMinutes, "scopes": x.Scopes, "claim_groups": x.ClaimGroups,
 		"claim_username": x.ClaimUsername, "claim_name": x.ClaimName, "claim_email": x.ClaimEmail,
 		"clock_skew_seconds": x.ClockSkewSeconds, "max_session_hours": x.MaxSessionHours, "legacy_paths": x.LegacyPaths,
@@ -223,7 +224,7 @@ func ssoErrorCode(err error) string {
 		return "SSO_TARGET_BLOCKED"
 	}
 	for _, e := range []error{sso.ErrDisabled, sso.ErrNoExternalURL, sso.ErrProvider, sso.ErrState, sso.ErrToken, sso.ErrStaleAuth, sso.ErrTooManyPending,
-		sso.ErrGroupOverage, sso.ErrTenant} {
+		sso.ErrGroupOverage, sso.ErrTenant, sso.ErrNoDirectory} {
 		if errors.Is(err, e) {
 			return e.Error()
 		}
@@ -278,35 +279,6 @@ func (a *API) oidcStart(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteLaxMode, MaxAge: 600})
 	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, url, http.StatusSeeOther)
-}
-
-var usernameUnsafe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
-
-// usernameFor derives a valid local username from the provider claims.
-func usernameFor(c sso.Claims) string {
-	u := c.Username
-	if u == "" && c.Email != "" {
-		u = c.Email[:max(strings.IndexByte(c.Email, '@'), 0)]
-	}
-	u = strings.Trim(usernameUnsafe.ReplaceAllString(u, "-"), "-._")
-	if len(u) > 60 {
-		u = u[:60]
-	}
-	for len(u) < 3 {
-		u += "x"
-	}
-	return u
-}
-
-func displayNameFor(c sso.Claims, username string) string {
-	n := strings.TrimSpace(c.Name)
-	if n == "" {
-		n = username
-	}
-	if r := []rune(n); len(r) > 100 {
-		n = string(r[:100])
-	}
-	return n
 }
 
 // oidcCallback completes a sign-in or a re-authentication.
@@ -374,6 +346,10 @@ func (a *API) oidcCallback(w http.ResponseWriter, r *http.Request) {
 		a.ssoFail(w, r, purpose, code)
 	}
 	if role == "" {
+		// A linked account without a matching rule is orphaned.
+		if u, err := a.users.GetByOIDC(r.Context(), users.ProviderID, res.Claims.Subject); err == nil {
+			a.identity.MarkOrphaned(r.Context(), u, users.OrphanNoMapping)
+		}
 		denied("no_role", "SSO_NO_ACCESS", res.Claims.Username)
 		return
 	}
@@ -412,9 +388,12 @@ func (a *API) oidcCallback(w http.ResponseWriter, r *http.Request) {
 		denied("disabled", "SSO_ACCOUNT_DISABLED", u.Username)
 		return
 	}
-	if err := a.users.SyncFromProvider(r.Context(), u.ID, displayNameFor(res.Claims, u.Username), emailFor(res.Claims), role); err != nil && !errors.Is(err, users.ErrLastAdmin) {
+	if err := a.users.SyncFromProvider(r.Context(), u.ID, identity.DisplayNameFor(res.Claims, u.Username), identity.EmailFor(res.Claims), role); err != nil && !errors.Is(err, users.ErrLastAdmin) {
 		a.internalError(w, r, err)
 		return
+	}
+	if u.OrphanedSince != nil {
+		a.identity.ClearOrphaned(r.Context(), u)
 	}
 	token, sess, err := a.sessions.Create(r.Context(), u.ID, "oidc", clientIP(r), r.UserAgent(), a.sessionPolicy())
 	if err != nil {
@@ -465,13 +444,6 @@ func (a *API) accountFor(ctx context.Context, c sso.Claims, _ bool) (*users.User
 	return nil, "", errAmbiguousEmail
 }
 
-func emailFor(c sso.Claims) string {
-	if len(c.Email) > 254 || !strings.Contains(c.Email, "@") {
-		return ""
-	}
-	return c.Email
-}
-
 // oidcTestResult stores the outcome of a test sign-in: claims (no tokens),
 // matching rules, the resulting role and the account that would be used.
 func (a *API) oidcTestResult(w http.ResponseWriter, r *http.Request, res *sso.Result, role string) {
@@ -493,7 +465,7 @@ func (a *API) oidcTestResult(w http.ResponseWriter, r *http.Request, res *sso.Re
 	case u != nil:
 		tr.Account = map[string]any{"action": how, "username": u.Username, "display_name": u.DisplayName}
 	case role != "" && cfg.AutoCreate:
-		tr.Account = map[string]any{"action": "create", "username": usernameFor(res.Claims)}
+		tr.Account = map[string]any{"action": "create", "username": identity.UsernameFor(res.Claims)}
 	default:
 		tr.Account = map[string]any{"action": "denied"}
 	}
@@ -514,14 +486,14 @@ func (a *API) oidcTestResult(w http.ResponseWriter, r *http.Request, res *sso.Re
 // createSSOUser creates the account at the first sign-in. A taken
 // username gets a digit appended; the e-mail address stays unchanged.
 func (a *API) createSSOUser(r *http.Request, c sso.Claims, role string) (*users.User, error) {
-	base := usernameFor(c)
+	base := identity.UsernameFor(c)
 	for i := 1; i < 100; i++ {
 		name := base
 		if i > 1 {
 			name = fmt.Sprintf("%s%d", base, i)
 		}
-		u := &users.User{ID: ids.New(), Username: name, DisplayName: displayNameFor(c, name), Role: role, Enabled: true,
-			Theme: "system", Email: emailFor(c), OIDCSubject: c.Subject}
+		u := &users.User{ID: ids.New(), Username: name, DisplayName: identity.DisplayNameFor(c, name), Role: role, Enabled: true,
+			Theme: "system", Email: identity.EmailFor(c), OIDCSubject: c.Subject}
 		err := a.users.Create(r.Context(), u)
 		if errors.Is(err, users.ErrUsernameTaken) {
 			continue
@@ -551,7 +523,7 @@ func (a *API) oidcStepUp(w http.ResponseWriter, r *http.Request, res *sso.Result
 		a.ssoFail(w, r, "stepup", "SSO_WRONG_ACCOUNT")
 		return
 	}
-	a.users.SyncFromProvider(r.Context(), u.ID, displayNameFor(res.Claims, u.Username), emailFor(res.Claims), role)
+	a.users.SyncFromProvider(r.Context(), u.ID, identity.DisplayNameFor(res.Claims, u.Username), identity.EmailFor(res.Claims), role)
 	a.sessions.MarkStepUp(r.Context(), sess.ID)
 	a.sessions.SetOIDC(r.Context(), sess.ID, auth.OIDCState{SID: res.Claims.SessionID, RefreshEnc: a.sso.SealToken(res.Tokens.Refresh),
 		IDTokenEnc: a.sso.SealToken(res.Tokens.IDToken)})
@@ -680,12 +652,16 @@ func (a *API) checkSSOSession(ctx context.Context, sess *auth.Session, u *users.
 	}
 	role := sso.Evaluate(cfg.Rules, claims)
 	if role == "" {
+		a.identity.MarkOrphaned(ctx, u, users.OrphanNoMapping)
 		return end("no_role")
+	}
+	if u.OrphanedSince != nil {
+		a.identity.ClearOrphaned(ctx, u)
 	}
 	if role != u.Role {
 		a.priv.EndForUser(u.ID)
 	}
-	if err := a.users.SyncFromProvider(ctx, u.ID, displayNameFor(claims, u.Username), emailFor(claims), role); err != nil && !errors.Is(err, users.ErrLastAdmin) {
+	if err := a.users.SyncFromProvider(ctx, u.ID, identity.DisplayNameFor(claims, u.Username), identity.EmailFor(claims), role); err != nil && !errors.Is(err, users.ErrLastAdmin) {
 		a.log.Warn("single sign-on account not updated", "error", err)
 	}
 	sid := claims.SessionID

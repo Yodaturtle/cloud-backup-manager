@@ -1087,10 +1087,11 @@ label.docker-row { cursor: pointer; }
 .form-toolbar { position: sticky; top: 0; z-index: 15; display: flex; align-items: center; justify-content: space-between; gap: 1rem;
   margin: -1.25rem -1.5rem 1rem; padding: 0.65rem 1.5rem; background: var(--side); border-bottom: 1px solid var(--line);
   border-radius: var(--r-md) var(--r-md) 0 0; min-height: 3.25rem; }
-.form-toolbar-status { flex: 0 2 auto; color: var(--text-2); font-size: 0.88rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.form-toolbar-status { flex: 0 10 auto; color: var(--text-2); font-size: 0.88rem; min-width: 6.5rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .form-toolbar-actions { display: flex; gap: 0.5rem; flex: 1 1 auto; min-width: 0; justify-content: flex-end; }
 .form-toolbar-extra { flex: 1 1 auto; min-width: 0; display: flex; justify-content: flex-end; }
 .form-toolbar-extra > * { width: 100%; }
+.form-toolbar-extra > .action-bar { width: var(--action-full, 100%); max-width: 100%; }
 .form-toolbar-actions > .btn { flex-shrink: 0; }
 .unsaved-dot::before { content: ""; display: inline-block; width: 0.5rem; height: 0.5rem; border-radius: 50%; background: var(--warn); margin-right: 0.45rem; vertical-align: 1px; }
 .form-toolbar { background: var(--surface); }
@@ -1110,7 +1111,8 @@ label.docker-row { cursor: pointer; }
 .provider-panel li { line-height: 1.45; }
 .copy-row { display: flex; align-items: flex-start; gap: 0.5rem; margin-top: 0.35rem; }
 .copy-row pre, .copy-row code.copy-value { flex: 1; margin: 0; min-width: 0; overflow-x: auto; }
-.mail-status { display: inline-flex; align-items: center; gap: 0.5rem; }
+.mail-status { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
+.mail-status > .muted { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mail-log-filters { display: flex; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 0.9rem; }
 .mail-log-filters .field { margin: 0; min-width: 160px; }
 .mail-log-filters .field:last-child { flex: 1; }
@@ -1119,3 +1121,7 @@ label.docker-row { cursor: pointer; }
 .alert-banner { margin: 0.75rem 1.5rem 0; }
 @media (max-width: 880px) { .alert-banner { margin: 0.75rem 1rem 0; } }
 .sso-rules-head > .grow { flex: 1 1 auto; }
+.table-toolbar { display: flex; align-items: flex-end; gap: 0.5rem; flex-wrap: wrap; margin: 0.75rem 0; }
+.table-toolbar .field { margin: 0; min-width: 14rem; }
+.grow { flex: 1 1 auto; }
+.form-toolbar-status:empty { min-width: 0; }

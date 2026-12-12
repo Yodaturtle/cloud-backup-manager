@@ -22,9 +22,13 @@ const typeOrder: SsoRuleType[] = ["group", "realm_role", "role", "app_role"];
  * is grouped by type, each entry carries its type label; a typed value that
  * is not in the list can be taken over as group or role.
  */
-export function SsoPicker({ value, entries, onChange, invalid, types = typeOrder, typeLabel }: {
+export function SsoPicker({ value, entries, onChange, invalid, types = typeOrder, typeLabel, typeHead, groupPaths = true }: {
   value: SsoRule; entries: SsoEntry[]; onChange: (r: SsoRule) => void; invalid?: boolean; types?: SsoRuleType[];
   typeLabel?: (ty: SsoRuleType) => string;
+  /** Heading of a type in the list (plural). */
+  typeHead?: (ty: SsoRuleType) => string;
+  /** Groups are paths ("/" prefix for typed names); false for group IDs. */
+  groupPaths?: boolean;
 }) {
   const { t } = useI18n();
   const id = useId();
@@ -39,16 +43,17 @@ export function SsoPicker({ value, entries, onChange, invalid, types = typeOrder
   }, []);
   const q = query.trim().toLowerCase();
   const list = useMemo(() => {
-    const hits = entries.filter((e) => !q || e.value.toLowerCase().includes(q)).slice(0, 200);
+    const hits = entries.filter((e) => !q || e.value.toLowerCase().includes(q) || (e.label ?? "").toLowerCase().includes(q)).slice(0, 200);
     return typeOrder.flatMap((ty) => hits.filter((e) => e.type === ty));
   }, [entries, q]);
   const exact = entries.some((e) => e.value.toLowerCase() === q);
   const free: SsoEntry[] = query.trim() && !exact
-    ? typeOrder.filter((ty) => types.includes(ty)).map((ty) => ({ type: ty, value: ty === "group" && !query.trim().startsWith("/") ? "/" + query.trim() : query.trim(), source: "manual" }))
+    ? typeOrder.filter((ty) => types.includes(ty)).map((ty) => ({ type: ty, value: ty === "group" && groupPaths && !query.trim().startsWith("/") ? "/" + query.trim() : query.trim(), source: "manual" }))
     : [];
   const options = [...list, ...free];
   const pick = (e: SsoEntry) => {
-    onChange({ ...value, type: e.type, value: e.value, id: e.id || undefined, subgroups: e.type === "group" ? value.subgroups : undefined });
+    onChange({ ...value, type: e.type, value: e.value, id: e.id || undefined, label: e.label || undefined,
+      subgroups: e.type === "group" ? value.subgroups : undefined });
     setQuery("");
     setOpen(false);
   };
@@ -58,7 +63,7 @@ export function SsoPicker({ value, entries, onChange, invalid, types = typeOrder
       <div className={"sso-picker-input" + (invalid ? " invalid" : "")}>
         {value.value && !open && <span className="tag tag-accent">{label(value.type)}</span>}
         <input id={id} role="combobox" aria-expanded={open} aria-controls={id + "-list"} aria-label={t("sso.rule_source")}
-          value={open ? query : value.value ? shortPath(value.value) : ""} title={value.value}
+          value={open ? query : value.label || (value.value ? shortPath(value.value) : "")} title={value.value}
           placeholder={value.value ? "" : t("sso.search")}
           onFocus={() => { setOpen(true); setActive(0); }}
           onChange={(e) => { setQuery(e.target.value); setOpen(true); setActive(0); }}
@@ -77,11 +82,11 @@ export function SsoPicker({ value, entries, onChange, invalid, types = typeOrder
             const head = !prev || prev.type !== e.type || (e.source === "manual" && prev.source !== "manual");
             return (
               <li key={e.type + e.value + e.source} role="option" aria-selected={i === active}>
-                {head && <div className="sso-picker-head">{e.source === "manual" ? t("sso.take_over") : t(`sso.types.${e.type}`)}</div>}
+                {head && <div className="sso-picker-head">{e.source === "manual" ? t("sso.take_over") : typeHead ? typeHead(e.type) : t(`sso.types.${e.type}`)}</div>}
                 <button type="button" className={"sso-picker-option" + (i === active ? " active" : "")} title={e.value}
                   onMouseEnter={() => setActive(i)} onMouseDown={(ev) => ev.preventDefault()} onClick={() => pick(e)}>
                   <span className="tag">{label(e.type)}</span>
-                  <span className="sso-picker-value">{shortPath(e.value, 60)}</span>
+                  <span className="sso-picker-value">{e.label ? <>{e.label} <span className="muted small">{e.value}</span></> : shortPath(e.value, 60)}</span>
                   {e.source === "seen" && <span className="muted small">{t("sso.seen")}</span>}
                 </button>
               </li>

@@ -19,6 +19,7 @@ import (
 	"cloudbackupmanager/internal/cryptobox"
 	"cloudbackupmanager/internal/docker"
 	"cloudbackupmanager/internal/engine"
+	"cloudbackupmanager/internal/identity"
 	"cloudbackupmanager/internal/jobs"
 	"cloudbackupmanager/internal/notify"
 	"cloudbackupmanager/internal/privsession"
@@ -50,6 +51,7 @@ type Deps struct {
 	Notifier      *notify.Notifier
 	Keys          *repokeys.Store
 	SSO           *sso.Service
+	Identity      *identity.Service
 	AuthLog       *authlog.Logger
 	Retention     *retention.Sweeper
 	Mail          *mail.Service
@@ -79,6 +81,7 @@ type API struct {
 	notifier *notify.Notifier
 	keys     *repokeys.Store
 	sso      *sso.Service
+	identity *identity.Service
 	authLog  *authlog.Logger
 	sweeper  *retention.Sweeper
 	mail     *mail.Service
@@ -97,6 +100,10 @@ func New(d Deps) http.Handler {
 		servers: d.Servers, priv: d.Priv, engine: d.Engine, jobs: d.Jobs, docker: d.Docker, notifier: d.Notifier, keys: d.Keys, sso: d.SSO, authLog: d.AuthLog, sweeper: d.Retention, mail: d.Mail, schema: d.SchemaVersion, started: d.Started}
 	if a.sso == nil {
 		a.sso = sso.New(d.Settings, d.Box, d.DB, d.Log)
+	}
+	a.identity = d.Identity
+	if a.identity == nil {
+		a.identity = identity.New(d.Settings, d.Users, d.Sessions, d.Priv, d.Audit, a.sso, d.Log)
 	}
 
 	api := http.NewServeMux()
@@ -124,6 +131,11 @@ func New(d Deps) http.Handler {
 	api.Handle("POST /api/v1/sso/test", a.authed(admin, a.ssoTestStart))
 	api.Handle("GET /api/v1/sso/test", a.authed(admin, a.ssoTestResult))
 	api.Handle("POST /api/v1/sso/switch-paths", a.authed(admin, a.ssoSwitchPaths))
+	api.Handle("POST /api/v1/sso/sync", a.authed(admin, a.ssoSync))
+	api.Handle("GET /api/v1/sso/orphans", a.authed(admin, a.ssoOrphans))
+	api.Handle("POST /api/v1/sso/orphans/delete", a.authed(admin, a.ssoOrphansDelete))
+	api.Handle("POST /api/v1/sso/precreate/preview", a.authed(admin, a.ssoPrecreatePreview))
+	api.Handle("POST /api/v1/sso/precreate", a.authed(admin, a.ssoPrecreate))
 
 	// Own account.
 	api.Handle("GET /api/v1/account", a.authed(viewer, a.accountGet))

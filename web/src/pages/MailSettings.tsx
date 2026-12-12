@@ -74,7 +74,7 @@ function MailStatus({ m }: { m: MailSettings }) {
   const tag = m.mode === "live" ? "tag tag-ok" : m.mode === "simulation" ? "tag tag-warn" : "tag";
   let state = m.verified ? t("mail.state.verified", { at: formatDateTime(m.checked_at, lang) }) : t("mail.state.unverified");
   if (m.transport === "ms_account" && m.account_expired) state = t("mail.state.expired");
-  return <span className="mail-status"><span className={tag} style={{ marginLeft: 0 }}>{modeLabel(t, m)}</span><span className="muted small">{state}</span></span>;
+  return <span className="mail-status"><span className={tag} style={{ marginLeft: 0 }}>{modeLabel(t, m)}</span><span className="muted small" title={state}>{state}</span></span>;
 }
 
 /** Settings section "E-mail" of the central mail module. */

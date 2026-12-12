@@ -28,6 +28,7 @@ import (
 	"cloudbackupmanager/internal/docker"
 	"cloudbackupmanager/internal/engine"
 	"cloudbackupmanager/internal/httpapi"
+	"cloudbackupmanager/internal/identity"
 	"cloudbackupmanager/internal/jobs"
 	"cloudbackupmanager/internal/notify"
 	"cloudbackupmanager/internal/privsession"
@@ -117,6 +118,12 @@ func (b *browser) session() map[string]any {
 
 func kcAdmin(t *testing.T, kc, method, path string, body any) int {
 	t.Helper()
+	code, _ := kcAdminBody(t, kc, method, path, body)
+	return code
+}
+
+func kcAdminBody(t *testing.T, kc, method, path string, body any) (int, []byte) {
+	t.Helper()
 	form := url.Values{"grant_type": {"password"}, "client_id": {"admin-cli"}, "username": {"admin"}, "password": {"admin"}}
 	resp, err := http.PostForm(kc+"/realms/master/protocol/openid-connect/token", form)
 	if err != nil {
@@ -139,9 +146,9 @@ func kcAdmin(t *testing.T, kc, method, path string, body any) int {
 	if err != nil {
 		t.Fatal(err)
 	}
-	io.Copy(io.Discard, resp.Body)
+	raw, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	return resp.StatusCode
+	return resp.StatusCode, raw
 }
 
 // TestSingleSignOn runs the OpenID Connect sign-in against a real Keycloak
@@ -178,6 +185,7 @@ func TestSingleSignOn(t *testing.T) {
 	guard := netguard.New(nil)
 	d.SSO = sso.New(st, box, db, log)
 	d.SSO.HTTP = guard.Client(15 * time.Second)
+	d.Identity = identity.New(st, us, d.Sessions, priv, rec, d.SSO, log)
 	l, err := net.Listen("tcp", "127.0.0.1:18091")
 	if err != nil {
 		t.Fatal(err)
@@ -391,6 +399,86 @@ func TestSingleSignOn(t *testing.T) {
 	}
 	if code, m := admin.api("POST", "/api/v1/sso/switch-paths", map[string]any{}); code != 200 || st.Get().SSO.LegacyPaths {
 		t.Fatalf("switch paths: %d %v", code, m)
+	}
+
+	// Pre-created accounts: a new member of a mapped group is offered
+	// with its permission; already linked and disabled accounts are not
+	// created again.
+	if c := kcAdmin(t, kc, "POST", "/users", map[string]any{"username": "erin", "enabled": true, "firstName": "Erin", "lastName": "Early",
+		"email": "erin@example.org", "emailVerified": true}); c != 201 {
+		t.Fatalf("create erin: %d", c)
+	}
+	_, raw := kcAdminBody(t, kc, "GET", "/users?username=erin&exact=true", nil)
+	var found []struct {
+		ID string `json:"id"`
+	}
+	json.Unmarshal(raw, &found)
+	if len(found) != 1 {
+		t.Fatalf("erin not found: %s", raw)
+	}
+	erinID := found[0].ID
+	kcAdmin(t, kc, "PUT", "/users/"+erinID+"/groups/"+realm.Groups["Sales"], nil)
+	code, m = admin.api("POST", "/api/v1/sso/precreate/preview", map[string]any{})
+	byName := map[string]map[string]any{}
+	if items, ok := m["items"].([]any); ok {
+		for _, it := range items {
+			x := it.(map[string]any)
+			byName[x["name"].(string)] = x
+		}
+	}
+	if code != 200 || byName["Erin Early"]["status"] != "new" || byName["Erin Early"]["role"] != "operator" ||
+		byName["Alice Admin"]["status"] != "exists" || byName["Bob Operator"] != nil || byName["Carol Nobody"] != nil {
+		t.Fatalf("pre-create preview: %d %v", code, m)
+	}
+	code, m = admin.api("POST", "/api/v1/sso/precreate", map[string]any{"subjects": []string{erinID}})
+	if code != 200 || m["created"].(float64) != 1 {
+		t.Fatalf("pre-create: %d %v", code, m)
+	}
+	erin, err := us.GetByOIDC(context.Background(), users.ProviderID, erinID)
+	if err != nil || erin.Role != "operator" || erin.Email != "erin@example.org" || erin.DisplayName != "Erin Early" || erin.PasswordHash != "" {
+		t.Fatalf("pre-created account: %+v %v", erin, err)
+	}
+
+	// Orphaned accounts: deleted at the provider or without a matching
+	// rule; back in the group means restored.
+	kcAdmin(t, kc, "DELETE", "/users/"+erinID, nil)
+	kcAdmin(t, kc, "DELETE", "/users/"+realm.Users["dave"]+"/groups/"+realm.Groups["Support"], nil)
+	code, m = admin.api("POST", "/api/v1/sso/sync", map[string]any{})
+	if code != 200 || m["result"].(map[string]any)["orphaned"].(float64) != 2 {
+		t.Fatalf("sync: %d %v", code, m)
+	}
+	code, m = admin.api("GET", "/api/v1/sso/orphans", nil)
+	reasons := map[string]string{}
+	for _, it := range m["items"].([]any) {
+		x := it.(map[string]any)
+		reasons[x["username"].(string)] = x["reason"].(string)
+	}
+	if code != 200 || reasons["erin"] != "deleted" || reasons["dsupport"] != "no_mapping" || len(reasons) != 2 {
+		t.Fatalf("orphans: %d %v", code, m)
+	}
+	kcAdmin(t, kc, "PUT", "/users/"+realm.Users["dave"]+"/groups/"+realm.Groups["Support"], nil)
+	if code, m := admin.api("GET", "/api/v1/sso/orphans?refresh=1", nil); code != 200 || len(m["items"].([]any)) != 1 {
+		t.Fatalf("orphans after restore: %d %v", code, m)
+	}
+	if code, m := admin.api("POST", "/api/v1/sso/orphans/delete", map[string]any{"ids": []string{erin.ID, localID}}); code != 200 || m["deleted"].(float64) != 1 {
+		t.Fatalf("delete orphans: %d %v", code, m)
+	}
+	if _, err := us.Get(context.Background(), localID); err != nil {
+		t.Fatal("a linked account that is not orphaned was deleted")
+	}
+	// Automatic deletion after the period.
+	bobUser, _ := us.GetByOIDC(context.Background(), users.ProviderID, realm.Users["bob"])
+	d.Identity.MarkOrphaned(context.Background(), bobUser, users.OrphanDeleted)
+	if n, _ := d.Identity.AutoDelete(context.Background()); n != 0 {
+		t.Fatal("deleted without automatic deletion")
+	}
+	st.UpdateSSO(context.Background(), func(x *settings.SSO) { x.OrphanAutoDelete, x.OrphanDeleteDays = true, 1 })
+	if n, _ := d.Identity.AutoDelete(context.Background()); n != 0 {
+		t.Fatal("deleted before the period")
+	}
+	db.Exec(`UPDATE users SET orphaned_since = '2000-01-01T00:00:00Z' WHERE id = ?`, bobUser.ID)
+	if n, _ := d.Identity.AutoDelete(context.Background()); n != 1 {
+		t.Fatal("not deleted after the period")
 	}
 
 	// Local accounts keep working; SSO users cannot use the password login.

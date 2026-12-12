@@ -74,8 +74,8 @@ func TestExtractEntraAndGeneric(t *testing.T) {
 		t.Fatalf("foreign tenant: %v", err)
 	}
 	over := map[string]any{"tid": tenant, "oid": "c", "_claim_names": map[string]any{"groups": "src1"}}
-	if _, err := extract([]map[string]any{over}, cfg); !errors.Is(err, ErrGroupOverage) {
-		t.Fatalf("overage: %v", err)
+	if c, err := extract([]map[string]any{over}, cfg); err != nil || !c.GroupOverage {
+		t.Fatalf("overage: %v %+v", err, c)
 	}
 	gen := settings.SSO{Provider: settings.ProviderGeneric, ClaimGroups: "custom.groups", ClaimUsername: "user", ClaimName: "name", ClaimEmail: "mail"}
 	g := map[string]any{"user": "bob", "mail": "bob@example.org", "email_verified": true, "custom": map[string]any{"groups": []any{"ops"}}}

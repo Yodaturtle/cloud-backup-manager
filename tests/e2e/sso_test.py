@@ -18,6 +18,7 @@ SHOTS = os.environ.get("CBM_E2E_SHOTS", "/tmp/cbm-shots")
 PASSWORD = "correct horse battery"
 os.makedirs(SHOTS, exist_ok=True)
 # A fresh instance is set up here; after smoke_test.py it already is.
+import urllib.parse
 import urllib.request
 status = json.load(urllib.request.urlopen(BASE + "/api/v1/setup/status"))
 if not status["initialized"]:
@@ -79,6 +80,27 @@ def add_mapping(page, text, option, role, subgroups=None):
     dlg.get_by_label("Berechtigung").select_option(role)
     dlg.get_by_role("button", name="Speichern").click()
     expect(page.locator("dialog[open]")).to_have_count(0)
+
+
+def kc_admin(method, path):
+    """Calls the Keycloak admin API of the test realm."""
+    data = urllib.parse.urlencode({"grant_type": "password", "client_id": "admin-cli", "username": "admin", "password": "admin"}).encode()
+    token = json.load(urllib.request.urlopen(KC + "/realms/master/protocol/openid-connect/token", data))["access_token"]
+    req = urllib.request.Request(KC + "/admin/realms/cbm-test" + path, method=method, headers={"Authorization": "Bearer " + token})
+    urllib.request.urlopen(req).read()
+
+
+def sso_action(page, name):
+    """Runs an action of the settings toolbar, also from the "…" menu."""
+    bar = page.locator("#settings-sso .action-bar")
+    expect(bar).to_be_visible()
+    page.wait_for_timeout(800)
+    button = bar.get_by_role("button", name=name, exact=True)
+    if button.count() and button.is_visible():
+        button.click()
+        return
+    bar.locator(".menu .action-more").click()
+    page.get_by_role("menuitem", name=name).click()
 
 
 def save_sso(page):
@@ -224,6 +246,36 @@ with sync_playwright() as p:
     fresh.wait_for_url(BASE + "/jobs", timeout=15000)
     expect(fresh.get_by_role("heading", name="Backup")).to_be_visible()
     fresh.goto(BASE + "/login?local=1")
+
+    # Pre-create accounts: dave has not signed in yet.
+    admin.goto(BASE + "/settings/sso")
+    sso_action(admin, "Benutzer vorab anlegen …")
+    dlg = admin.get_by_role("dialog", name="Benutzer vorab anlegen")
+    dlg.get_by_role("button", name="Vorschau laden").click()
+    expect(dlg.get_by_role("row", name=re.compile("Dave Support"))).to_contain_text("Neu", timeout=20000)
+    expect(dlg.get_by_role("row", name=re.compile("Alice Admin"))).to_contain_text("Bereits vorhanden")
+    shot(admin, "48-sso-precreate")
+    dlg.get_by_role("button", name="Anlegen (1)").click()
+    confirm = admin.get_by_role("dialog", name="Konten anlegen")
+    confirm.get_by_role("button", name="Anlegen (1)").click()
+    confirm_step_up(admin)
+    expect(admin.get_by_text("1 angelegt, 0 verknüpft.")).to_be_visible(timeout=15000)
+    expect(dlg.get_by_role("row", name=re.compile("Dave Support"))).to_contain_text("Bereits vorhanden")
+    dlg.get_by_role("button", name="Schließen").last.click()
+
+    # Orphaned accounts: dave is deleted at the provider.
+    kc_admin("DELETE", "/users/" + realm["users"]["dave"])
+    sso_action(admin, "Verwaiste Konten prüfen …")
+    dlg = admin.get_by_role("dialog", name="Verwaiste Konten")
+    row = dlg.get_by_role("row", name=re.compile("Dave Support"))
+    expect(row).to_contain_text("Im Verzeichnis gelöscht", timeout=20000)
+    row.click()
+    shot(admin, "49-sso-orphans")
+    dlg.get_by_role("button", name="Löschen (1)").click()
+    confirm = admin.get_by_role("dialog", name="Konten löschen")
+    confirm.get_by_role("button", name="Löschen (1)").click()
+    confirm_step_up(admin)
+    expect(dlg.get_by_text("Keine verwaisten Konten.")).to_be_visible(timeout=15000)
     browser.close()
 
 errors = [e for e in errors if not re.search(r"status of 4\d\d", e)]

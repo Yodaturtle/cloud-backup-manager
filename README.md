@@ -61,7 +61,8 @@ and no data passes through third-party services.
 - **Single sign-on** – OpenID Connect (code flow with PKCE) with profiles
   for Keycloak, Microsoft Entra ID and generic providers; activation only
   after a connection check and test sign-in; permissions from groups or
-  roles; back-, front-channel and RP-initiated logout; local emergency
+  roles; directory synchronization with pre-created and orphaned accounts;
+  back-, front-channel and RP-initiated logout; local emergency
   administrator and local sign-in always available at `/login?local=1`.
 - German and English UI, light and dark theme.
 

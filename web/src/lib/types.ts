@@ -21,6 +21,8 @@ export interface User {
   sso: boolean;
   email: string;
   emergency: boolean;
+  orphaned_since?: string | null;
+  orphan_reason?: "deleted" | "no_mapping" | "";
 }
 
 export interface SessionView {
@@ -55,6 +57,7 @@ export interface SsoEntry {
   type: SsoRuleType;
   value: string;
   id?: string;
+  label?: string;
   source: "directory" | "seen" | "manual";
 }
 
@@ -86,6 +89,8 @@ export interface SsoSettings {
   provider_logout: boolean;
   auto_create: boolean;
   link_by_email: boolean;
+  orphan_auto_delete: boolean;
+  orphan_delete_days: number;
   directory: boolean;
   directory_sync: boolean;
   directory_sync_minutes: number;
@@ -865,4 +870,39 @@ export interface PreviewScanResult {
   unreadable: string[];
   truncated: boolean;
   seconds: number;
+}
+
+/** Result of a synchronization with the directory. */
+export interface SsoSyncResult {
+  at: string;
+  checked: number;
+  orphaned: number;
+  restored: number;
+  updated: number;
+  failed: number;
+  renamed: boolean;
+  directory: boolean;
+  error?: string;
+}
+
+/** Orphaned account of the identity provider. */
+export interface SsoOrphan {
+  id: string;
+  username: string;
+  display_name: string;
+  email: string;
+  reason: "deleted" | "no_mapping";
+  orphaned_since: string;
+  last_login_at: string | null;
+}
+
+/** Person of the directory in the preview of "pre-create accounts". */
+export interface SsoCandidate {
+  subject: string;
+  name: string;
+  email: string;
+  username: string;
+  role: Role;
+  status: "new" | "link" | "exists";
+  user_id?: string;
 }

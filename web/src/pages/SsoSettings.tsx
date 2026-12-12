@@ -7,7 +7,8 @@ import { api } from "../lib/api";
 import { errorMessage } from "../lib/errors";
 import { formatDateTime } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import type { Role, Settings, SsoCheck, SsoEntry, SsoProvider, SsoRule, SsoRuleType, SsoSettings, SsoTestResult } from "../lib/types";
+import type { Role, Settings, SsoCheck, SsoEntry, SsoProvider, SsoRule, SsoRuleType, SsoSettings, SsoSyncResult, SsoTestResult } from "../lib/types";
+import { OrphansDialog, PrecreateDialog } from "./SsoAccounts";
 import { CopyRow, SecretField } from "./MailSettings";
 import { SectionForm } from "./Settings";
 
@@ -39,6 +40,23 @@ export function SsoSection({ initial, onSaved }: { initial: SsoSettings; onSaved
   const [test, setTest] = useState<SsoTestResult | null>(null);
   const [error, setError] = useState("");
   const [dirReload, setDirReload] = useState(0);
+  const [dialog, setDialog] = useState<"" | "precreate" | "orphans">("");
+  const active = initial.enabled && initial.status !== "not_configured";
+  const directoryActive = active && initial.directory && initial.provider !== "generic";
+  const sync = async () => {
+    setBusy("sync");
+    setError("");
+    try {
+      const r = await api.post<{ result: SsoSyncResult }>("/api/v1/sso/sync", {});
+      toast(t("idp.synced", { checked: r.result.checked, orphaned: r.result.orphaned, restored: r.result.restored }));
+      onSaved(await api.get<Settings>("/api/v1/settings"));
+      setDirReload((n) => n + 1);
+    } catch (e) {
+      setError(errorMessage(e, t, tryT));
+    } finally {
+      setBusy("");
+    }
+  };
   const poll = useRef<number | null>(null);
   useEffect(() => () => { if (poll.current) window.clearInterval(poll.current); }, []);
 
@@ -114,6 +132,10 @@ export function SsoSection({ initial, onSaved }: { initial: SsoSettings; onSaved
               title: dirty ? t("mail.save_first") : undefined, priority: 2 },
             { key: "test", label: t("idp.test"), onClick: () => void runTest(), busy: busy === "test", disabled: dirty || !initial.issuer || !initial.paths,
               title: dirty ? t("mail.save_first") : undefined },
+            directoryActive && { key: "precreate", label: t("idp.precreate"), onClick: () => setDialog("precreate"), disabled: dirty, priority: 0,
+              title: dirty ? t("mail.save_first") : undefined },
+            active && { key: "orphans", label: t("idp.orphans"), onClick: () => setDialog("orphans"), disabled: dirty, priority: 0,
+              title: dirty ? t("mail.save_first") : undefined },
           ]} />
         )}>
         {(v, set, f) => (
@@ -151,8 +173,13 @@ export function SsoSection({ initial, onSaved }: { initial: SsoSettings; onSaved
               <legend>{t("idp.accounts")}</legend>
               <Checkbox label={t("idp.auto_create")} checked={v.auto_create} onChange={(x) => set("auto_create", x)} />
               <Checkbox label={t("idp.link_by_email")} checked={v.link_by_email} onChange={(x) => set("link_by_email", x)} />
+              <Checkbox label={t("idp.orphan_auto_delete")} checked={v.orphan_auto_delete} onChange={(x) => set("orphan_auto_delete", x)} />
+              {v.orphan_auto_delete && (
+                <Field label={t("idp.orphan_delete_days")} type="number" min={1} max={3650} value={String(v.orphan_delete_days)}
+                  error={f.orphan_delete_days} onChange={(e) => set("orphan_delete_days", num(e.target.value))} />
+              )}
             </fieldset>
-            {v.provider === "keycloak" && (
+            {v.provider !== "generic" && (
               <fieldset className="checklist">
                 <legend>{t("idp.directory_title")}</legend>
                 <Checkbox label={t("idp.directory")} checked={v.directory} onChange={(x) => set("directory", x)} />
@@ -177,7 +204,7 @@ export function SsoSection({ initial, onSaved }: { initial: SsoSettings; onSaved
             </details>
             <ProviderPanel s={initial} provider={v.provider} onSwitched={onSaved} />
             <Permissions form={v} rules={v.rules} onChange={(r) => set("rules", r)} errors={f} reload={dirReload}
-              onSync={v.directory && v.provider === "keycloak" ? () => setDirReload((n) => n + 1) : undefined} />
+              onSync={directoryActive && v.directory && v.provider === initial.provider ? () => void sync() : undefined} syncBusy={busy === "sync"} />
             {initial.paths && (
               <div className="field">
                 <label>{t("idp.local_login")}</label>
@@ -195,6 +222,8 @@ export function SsoSection({ initial, onSaved }: { initial: SsoSettings; onSaved
         <p>{t("idp.keep_text")}</p>
       </Dialog>
       {test && <TestResultDialog result={test} provider={initial.provider} onClose={() => setTest(null)} />}
+      {dialog === "precreate" && <PrecreateDialog s={initial} onClose={() => setDialog("")} />}
+      {dialog === "orphans" && <OrphansDialog s={initial} onClose={() => setDialog("")} />}
     </>
   );
 }
@@ -277,6 +306,7 @@ function ProviderPanel({ s, provider, onSwitched }: { s: SsoSettings; provider: 
             <li>{t("idp.entra.token")}</li>
             <li>{t("idp.entra.assignment")}</li>
             <li>{t("idp.entra.permissions")}</li>
+            <li>{t("idp.entra.directory")}</li>
             <li>{t("idp.entra.no_backchannel")}</li>
           </ul>
         </>
@@ -294,8 +324,9 @@ function ProviderPanel({ s, provider, onSwitched }: { s: SsoSettings; provider: 
 }
 
 /** Mapping table (type, name/path, role, status) with an add/edit dialog. */
-function Permissions({ form, rules, onChange, errors, reload, onSync }: {
+function Permissions({ form, rules, onChange, errors, reload, onSync, syncBusy }: {
   form: SsoSettings; rules: SsoRule[]; onChange: (r: SsoRule[]) => void; errors: Record<string, string>; reload: number; onSync?: () => void;
+  syncBusy?: boolean;
 }) {
   const { t, tryT } = useI18n();
   const [entries, setEntries] = useState<SsoEntry[]>([]);
@@ -348,14 +379,14 @@ function Permissions({ form, rules, onChange, errors, reload, onSync }: {
     <div className="sso-rules">
       <div className="sso-rules-head">
         <div className="grow"><strong>{t("idp.permissions")}</strong></div>
-        {onSync && <Button type="button" className="btn-small" variant="ghost" onClick={onSync}>{t("idp.sync")}</Button>}
+        {onSync && <Button type="button" className="btn-small" variant="ghost" onClick={onSync} busy={syncBusy}>{t("idp.sync")}</Button>}
         <Button type="button" className="btn-small" onClick={() => setEdit({ index: -1, rule: { type: types[0]!, value: "", role: "viewer", subgroups: true } })}>
           + {t("idp.add_mapping")}
         </Button>
       </div>
       {warnings.filter((w) => w !== "NOT_KEYCLOAK" && !w.startsWith("REALM_ROLES:")).length > 0 && (
         <Alert kind="warning" title={t("sso.directory_warning")}>
-          <ul className="plain small">{warnings.filter((w) => w !== "NOT_KEYCLOAK" && !w.startsWith("REALM_ROLES:")).map((w) => <li key={w}>{directoryWarning(w, tryT)}</li>)}</ul>
+          <ul className="plain small">{warnings.filter((w) => w !== "NOT_KEYCLOAK" && !w.startsWith("REALM_ROLES:")).map((w) => <li key={w}>{directoryWarning(w, tryT, form.provider)}</li>)}</ul>
         </Alert>
       )}
       {warnings.some((w) => w.startsWith("REALM_ROLES:")) && <p className="muted small">{t("sso.realm_roles_unreadable")}</p>}
@@ -419,7 +450,8 @@ function MappingDialog({ rule, isNew, provider, entries, onSave, onClose }: {
         ) : (
           <div className="field">
             <label>{t("idp.search_entry")}</label>
-            <SsoPicker value={r} entries={allowed} types={types} typeLabel={(ty) => t(`idp.type.${provider}.${ty}`)} onChange={(x) => setR({ ...r, ...x, subgroups: r.subgroups })} />
+            <SsoPicker value={r} entries={allowed} types={types} typeLabel={(ty) => t(`idp.type.${provider}.${ty}`)}
+              typeHead={(ty) => t(`idp.types.${provider}.${ty}`)} groupPaths={provider !== "entra"} onChange={(x) => setR({ ...r, ...x, subgroups: r.subgroups })} />
           </div>
         )}
         {r.type === "group" && provider !== "entra" && (
@@ -459,10 +491,11 @@ function TestResultDialog({ result, provider, onClose }: { result: SsoTestResult
 }
 
 /** Turns a directory warning ("PART:detail") into a readable line. */
-function directoryWarning(w: string, tryT: (k: string) => string | undefined): string {
+function directoryWarning(w: string, tryT: (k: string) => string | undefined, provider: SsoProvider): string {
   const i = w.indexOf(":");
   const part = i < 0 ? w : w.slice(0, i);
   const detail = i < 0 ? "" : w.slice(i + 1);
+  if (provider === "entra" && /\b40[13]\b/.test(detail)) return tryT("idp.entra.directory_403") ?? detail;
   if (/\b403\b/.test(detail)) { const m = tryT("sso.directory_403_" + part); if (m) return m; }
   if (/\b401\b/.test(detail)) return tryT("sso.directory_401") ?? detail;
   return `${tryT("sso.part." + part) ?? part}: ${detail}`;

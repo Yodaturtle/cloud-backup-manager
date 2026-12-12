@@ -97,6 +97,9 @@ type Claims struct {
 	Groups        []string
 	Roles         []string // client roles, app roles or a "roles" claim
 	RealmRoles    []string
+	// GroupOverage: the token carries no groups because there are too many
+	// (Entra); they are read from the directory or the sign-in is refused.
+	GroupOverage bool
 	// Raw are the received claims without tokens (for "Test sign-in").
 	Raw map[string]any `json:"-"`
 }
@@ -148,6 +151,8 @@ type Service struct {
 	// EnvSecret is the client secret from the environment; it takes
 	// precedence over the stored one.
 	EnvSecret string
+	// GraphBase overrides the Microsoft Graph endpoint (tests).
+	GraphBase string
 
 	mu      sync.Mutex
 	prov    *provider
@@ -319,8 +324,8 @@ func (s *Service) Check(ctx context.Context) *CheckResult {
 		res.ClientAuth = true
 		res.Items = append(res.Items, CheckItem{Key: "client_auth", OK: true})
 	}
-	if cfg.Directory && cfg.Provider == settings.ProviderKeycloak {
-		d, err := s.readDirectory(ctx, p, cfg.Issuer, true)
+	if cfg.Directory && cfg.Provider != settings.ProviderGeneric {
+		d, err := s.readDirectory(ctx, p, true)
 		switch {
 		case err != nil:
 			res.Items = append(res.Items, CheckItem{Key: "directory", Detail: errorText(err)})
@@ -500,6 +505,16 @@ func (s *Service) claims(ctx context.Context, p *provider, tok *oauth2.Token, no
 	if c.Subject == "" {
 		return Claims{}, "", fmt.Errorf("%w: no subject", ErrToken)
 	}
+	if c.GroupOverage {
+		if !p.cfg.Directory {
+			return Claims{}, "", ErrGroupOverage
+		}
+		groups, err := s.entraGroups(ctx, p, c.Subject)
+		if err != nil {
+			return Claims{}, "", fmt.Errorf("%w: %v", ErrGroupOverage, err)
+		}
+		c.Groups = groups
+	}
 	return c, raw, nil
 }
 
@@ -583,7 +598,7 @@ func extract(ms []map[string]any, cfg settings.SSO) (Claims, error) {
 		c.Subject = strings.ToLower(tid) + ":" + strings.ToLower(oid)
 		if names, ok := m["_claim_names"].(map[string]any); ok {
 			if _, over := names["groups"]; over {
-				return c, ErrGroupOverage
+				c.GroupOverage = true
 			}
 		}
 		for _, g := range strs(m["groups"]) {
@@ -858,8 +873,18 @@ type Entry struct {
 	Type  string `json:"type"`
 	Value string `json:"value"`
 	ID    string `json:"id,omitempty"`
+	// Label is the display name of entries whose value is an ID (Entra
+	// groups) or the display name of an app role.
+	Label string `json:"label,omitempty"`
 	// Source: directory (read from the provider) or seen (in a sign-in).
 	Source string `json:"source"`
+}
+
+func (e Entry) display() string {
+	if e.Label != "" {
+		return e.Label
+	}
+	return e.Value
 }
 
 // Seen lists the groups and roles seen in sign-ins.

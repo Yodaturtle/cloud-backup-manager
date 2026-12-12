@@ -51,7 +51,8 @@ export function UsersSection() {
               <tr key={u.id} className="row-link" onClick={() => setEditing(u)}>
                 <td>
                   <span className="cell-title">{u.display_name}{u.sso && <span className="tag tag-accent" title={t("users.sso_hint")}>{t("users.sso")}</span>}
-                    {u.emergency && <span className="tag tag-warn" title={t("users.emergency_hint")}>{t("users.emergency")}</span>}</span>
+                    {u.emergency && <span className="tag tag-warn" title={t("users.emergency_hint")}>{t("users.emergency")}</span>}
+                    {u.orphaned_since && <span className="tag tag-bad" title={u.orphan_reason ? t(`users.orphan.${u.orphan_reason}`) : undefined}>{t("users.no_access")}</span>}</span>
                   <span className="cell-sub">{u.username}{u.id === me?.id ? " · " + t("users.you") : ""}</span>
                 </td>
                 <td>{tryT("role." + u.role)}</td>
