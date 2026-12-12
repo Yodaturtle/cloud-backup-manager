@@ -1,0 +1,23 @@
+# Dependencies and build output
+/web/node_modules/
+/web/dist/
+/internal/webui/dist/*
+!/internal/webui/dist/.keep
+/internal/helperbin/bin/*
+!/internal/helperbin/bin/.keep
+/cbm-server
+
+# Local data and secrets
+*.db
+*.db-wal
+*.db-shm
+/.env
+/secrets/
+/compose.yml
+/logs/
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store

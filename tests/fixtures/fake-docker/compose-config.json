@@ -1,0 +1,7 @@
+{"name":"webapp","services":{
+  "app":{"image":"webapp:29","build":{"context":"/srv/fixture/build/webapp","dockerfile":"Dockerfile"},
+         "env_file":[{"path":"/srv/fixture/stacks/webapp/app.env","required":true}],
+         "environment":{"APP_ADMIN_PASSWORD":"must-never-leak"}},
+  "db":{"image":"mariadb:10.11","env_file":["db.env"]}},
+ "secrets":{"db_password":{"file":"/srv/fixture/secrets/webapp/db_password"}},
+ "configs":{"php":{"file":"/srv/fixture/configs/webapp/php.ini"}}}

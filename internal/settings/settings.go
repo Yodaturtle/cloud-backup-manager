@@ -1,0 +1,946 @@
+// Package settings stores validated, non-sensitive application settings.
+//
+// Settings are grouped into sections, each persisted as one JSON document.
+// Secrets must never be stored here.
+package settings
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"path"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"cloudbackupmanager/internal/config"
+	"cloudbackupmanager/internal/dbtime"
+)
+
+// General contains presentation and job defaults.
+type General struct {
+	ApplicationName      string `json:"application_name"`
+	ExternalURL          string `json:"external_url"`
+	DefaultTimezone      string `json:"default_timezone"`
+	DefaultLanguage      string `json:"default_language"`
+	DefaultRetention     int    `json:"default_retention"`
+	DefaultCompression   string `json:"default_compression"`
+	DefaultHashing       string `json:"default_hashing"`
+	DefaultBandwidthMBps int    `json:"default_bandwidth_mbps"`
+	// Concurrency limits of backup runs.
+	MaxJobsPerServer int `json:"max_jobs_per_server"`
+	MaxJobsGlobal    int `json:"max_jobs_global"`
+	// DockerProfileRoot is the optional root of a per-project layout
+	// (<root>/configs/<project>, <root>/secrets/<project>, ...). Empty disables it.
+	DockerProfileRoot string `json:"docker_profile_root"`
+}
+
+// Authentication contains login and session policy.
+type Authentication struct {
+	PasswordMinLength   int  `json:"password_min_length"`
+	SessionIdleHours    int  `json:"session_idle_hours"`
+	SessionAbsoluteDays int  `json:"session_absolute_days"`
+	StepUpMinutes       int  `json:"step_up_minutes"`
+	StepUpForRestore    bool `json:"step_up_for_restore"`
+	LoginMaxFailures    int  `json:"login_max_failures"`
+	LoginWindowMinutes  int  `json:"login_window_minutes"`
+}
+
+// Security contains network trust and privileged session policy.
+type Security struct {
+	TrustedProxies []string `json:"trusted_proxies"`
+	// OutboundAllow lists private networks (CIDR) the application may
+	// contact for single sign-on and mail; other private addresses are
+	// refused.
+	OutboundAllow             []string `json:"outbound_allow"`
+	PrivilegedIdleMinutes     int      `json:"privileged_idle_minutes"`
+	PrivilegedAbsoluteMinutes int      `json:"privileged_absolute_minutes"`
+}
+
+// Storage contains repository thresholds and defaults.
+type Storage struct {
+	WarningFreePercent          int  `json:"warning_free_percent"`
+	CriticalFreePercent         int  `json:"critical_free_percent"`
+	RepositoryEncryptionDefault bool `json:"repository_encryption_default"`
+	// RestoreTestDays warns when no successful test restore happened for
+	// this many days; 0 disables the warning.
+	RestoreTestDays int `json:"restore_test_days"`
+	// Periodic full verification; 0 disables it.
+	VerifyIntervalDays int  `json:"verify_interval_days"`
+	VerifyAllPeriodic  bool `json:"verify_all_periodic"`
+}
+
+// Retention holds every retention period of the application in one place.
+// 0 means "keep permanently". Days unless the name says otherwise.
+type Retention struct {
+	AuditDays          int `json:"audit_days"`
+	RunHistoryDays     int `json:"run_history_days"`
+	RestoreHistoryDays int `json:"restore_history_days"`
+	NotificationDays   int `json:"notification_days"`
+	DeletedPointDays   int `json:"deleted_point_days"`
+	DirectoryCacheDays int `json:"directory_cache_days"`
+	ApplicationLogDays int `json:"application_log_days"`
+	MailLogDays        int `json:"mail_log_days"`
+	ExportHours        int `json:"export_hours"`
+}
+
+// System contains internal state that is not editable through the generic
+// settings endpoint.
+type System struct {
+	Initialized         bool   `json:"initialized"`
+	InitializedAt       string `json:"initialized_at,omitempty"`
+	RecoveryConfirmed   bool   `json:"recovery_confirmed"`
+	RecoveryConfirmedAt string `json:"recovery_confirmed_at,omitempty"`
+	RecoveryConfirmedBy string `json:"recovery_confirmed_by,omitempty"`
+}
+
+// All is the complete settings snapshot.
+type All struct {
+	General        General        `json:"general"`
+	Authentication Authentication `json:"authentication"`
+	Security       Security       `json:"security"`
+	Storage        Storage        `json:"storage"`
+	Retention      Retention      `json:"retention"`
+	Notifications  Notifications  `json:"notifications"`
+	Mail           Mail           `json:"mail"`
+	SSO            SSO            `json:"sso"`
+	System         System         `json:"system"`
+}
+
+// SSO configures sign-in with OpenID Connect. The client secret is stored
+// encrypted with the master key (ClientSecretEnc); the API never returns it.
+type SSO struct {
+	Enabled bool   `json:"enabled"`
+	Issuer  string `json:"issuer"`
+	// ClientID of the confidential client at the identity provider.
+	ClientID        string `json:"client_id"`
+	ClientSecretEnc string `json:"client_secret_enc"`
+	// ButtonLabel of the sign-in button; empty uses a default text.
+	ButtonLabel string `json:"button_label"`
+	// AutoRedirect sends the login page straight to the identity provider;
+	// the local sign-in stays available at /login?local=1.
+	AutoRedirect bool `json:"auto_redirect"`
+	// LinkByUsername links an existing local account with the same username
+	// at the first sign-in; otherwise a new account is created.
+	LinkByUsername bool `json:"link_by_username"`
+	// Directory reads groups and roles of the identity provider (Keycloak
+	// admin API, service account of the client, read only) for the rule
+	// editor and keeps renamed entries assigned by their ID.
+	Directory bool `json:"directory"`
+	// Rules grant application roles; the highest matching role applies,
+	// without a match the sign-in is refused.
+	Rules []SSORule `json:"rules"`
+}
+
+// SSORule grants Role to members of a group or holders of a role.
+type SSORule struct {
+	Type      string `json:"type"`  // group, role (client role or roles claim), realm_role
+	Value     string `json:"value"` // group path or role name
+	ID        string `json:"id,omitempty"`
+	Subgroups bool   `json:"subgroups,omitempty"`
+	Role      string `json:"role"`
+}
+
+// Notifications configures alerts: who receives them and for which
+// events. Delivery is configured in the mail section.
+type Notifications struct {
+	Enabled      bool            `json:"enabled"`
+	Recipients   []string        `json:"recipients"`
+	Events       map[string]bool `json:"events"`
+	SendRecovery bool            `json:"send_recovery"`
+}
+
+// Mail configures the central mail module. Secrets are stored encrypted
+// (…Enc); the API never returns them. Expiry dates are optional
+// (YYYY-MM-DD) and only used for reminders.
+type Mail struct {
+	Mode           string `json:"mode"` // off, simulation, live
+	FromAddress    string `json:"from_address"`
+	FromName       string `json:"from_name"`
+	ReplyToEnabled bool   `json:"reply_to_enabled"`
+	ReplyTo        string `json:"reply_to"`
+	Transport      string `json:"transport"` // smtp, m365_app, ms_account
+
+	SMTPHost            string `json:"smtp_host"`
+	SMTPPort            int    `json:"smtp_port"`
+	SMTPEncryption      string `json:"smtp_encryption"` // starttls, tls, none
+	SMTPAuth            bool   `json:"smtp_auth"`
+	SMTPUsername        string `json:"smtp_username"`
+	SMTPPasswordEnc     string `json:"smtp_password_enc"`
+	SMTPPasswordExpires string `json:"smtp_password_expires"`
+
+	AppTenant        string `json:"app_tenant"`
+	AppClientID      string `json:"app_client_id"`
+	AppSecretEnc     string `json:"app_secret_enc"`
+	AppSecretExpires string `json:"app_secret_expires"`
+	AppObjectID      string `json:"app_object_id"`
+
+	AccountType          string `json:"account_type"` // organizations, consumers, common
+	AccountClientID      string `json:"account_client_id"`
+	AccountSecretEnc     string `json:"account_secret_enc"`
+	AccountSecretExpires string `json:"account_secret_expires"`
+	AccountRoute         string `json:"account_route"` // graph, smtp
+	AccountSMTPHost      string `json:"account_smtp_host"`
+
+	// Connection of "Microsoft account (connected)", set by the sign-in.
+	AccountAddress     string `json:"account_address"`
+	AccountRefreshEnc  string `json:"account_refresh_enc"`
+	AccountRouteLinked string `json:"account_route_linked"`
+	AccountRefreshedAt string `json:"account_refreshed_at"`
+	AccountExpired     bool   `json:"account_expired"`
+
+	// CheckedHash identifies the delivery configuration that passed
+	// "Check connection"; "live" requires that it matches.
+	CheckedHash string `json:"checked_hash"`
+	CheckedAt   string `json:"checked_at"`
+}
+
+// MailConnectionFields are set by the module itself, never by the form.
+var MailConnectionFields = []string{"account_address", "account_refresh_enc", "account_route_linked", "account_refreshed_at",
+	"account_expired", "checked_hash", "checked_at"}
+
+// DeliveryHash identifies everything that decides how mail is delivered.
+func (m Mail) DeliveryHash() string {
+	h := sha256.New()
+	for _, v := range []string{m.Transport, m.FromAddress, m.SMTPHost, strconv.Itoa(m.SMTPPort), m.SMTPEncryption, strconv.FormatBool(m.SMTPAuth),
+		m.SMTPUsername, m.SMTPPasswordEnc, m.AppTenant, m.AppClientID, m.AppSecretEnc, m.AccountType, m.AccountClientID,
+		m.AccountSecretEnc, m.AccountRoute, m.AccountSMTPHost, m.AccountAddress, m.AccountRouteLinked} {
+		h.Write([]byte(v))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// Verified reports whether the current delivery configuration passed the
+// connection check.
+func (m Mail) Verified() bool { return m.CheckedHash != "" && m.CheckedHash == m.DeliveryHash() }
+
+// NotificationEvents lists the supported events.
+var NotificationEvents = []string{"backup_failed", "sla", "host_key_changed", "helper_unsupported", "repository_low_space",
+	"verification_failed", "verification_overdue", "restore_failed", "docker_drift"}
+
+// Defaults returns the documented default values.
+func Defaults(defaultTimezone string) All {
+	return All{
+		General: General{
+			ApplicationName: "Cloud Backup Manager", DefaultTimezone: defaultTimezone, DefaultLanguage: "en",
+			DefaultRetention: 3, DefaultCompression: "balanced", DefaultHashing: "balanced",
+			MaxJobsPerServer: 1, MaxJobsGlobal: 2, DockerProfileRoot: "",
+		},
+		Authentication: Authentication{
+			PasswordMinLength: 12, SessionIdleHours: 8, SessionAbsoluteDays: 7, StepUpMinutes: 5,
+			StepUpForRestore: true, LoginMaxFailures: 10, LoginWindowMinutes: 15,
+		},
+		Security: Security{TrustedProxies: []string{}, OutboundAllow: []string{}, PrivilegedIdleMinutes: 60, PrivilegedAbsoluteMinutes: 240},
+		Storage: Storage{WarningFreePercent: 15, CriticalFreePercent: 5, RepositoryEncryptionDefault: true,
+			VerifyIntervalDays: 30},
+		Retention: Retention{AuditDays: 365, RunHistoryDays: 90, RestoreHistoryDays: 90, NotificationDays: 90,
+			DeletedPointDays: 90, DirectoryCacheDays: 90, ApplicationLogDays: 90, MailLogDays: 90, ExportHours: 24},
+		Notifications: Notifications{Recipients: []string{}, Events: defaultEvents(), SendRecovery: true},
+		Mail: Mail{Mode: "off", Transport: "smtp", SMTPPort: 587, SMTPEncryption: "starttls", AccountType: "organizations",
+			AccountRoute: "graph", AccountSMTPHost: "smtp.office365.com"},
+		SSO: SSO{Rules: []SSORule{}},
+	}
+}
+
+// ValidationError lists invalid fields.
+type ValidationError struct{ Fields map[string]string }
+
+func (e *ValidationError) Error() string {
+	parts := make([]string, 0, len(e.Fields))
+	for k, v := range e.Fields {
+		parts = append(parts, k+": "+v)
+	}
+	return "invalid settings: " + strings.Join(parts, "; ")
+}
+
+// Service caches settings in memory and persists changes.
+type Service struct {
+	db       *sql.DB
+	cfg      config.Config
+	mu       sync.RWMutex
+	current  All
+	defaults All
+	// retentionStored reports whether the retention section was ever saved.
+	retentionStored bool
+}
+
+// RetentionStored reports whether the retention periods were saved at
+// least once (before that, the defaults apply unconfirmed).
+func (s *Service) RetentionStored() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.retentionStored
+}
+
+// Load reads all sections, filling missing values with defaults.
+func Load(ctx context.Context, db *sql.DB, cfg config.Config) (*Service, error) {
+	s := &Service{db: db, cfg: cfg, defaults: Defaults(cfg.DefaultTimezone)}
+	cur := Defaults(cfg.DefaultTimezone)
+	rows, err := db.QueryContext(ctx, `SELECT key, value_json FROM settings`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	haveRetention, haveMail := false, false
+	var legacyMail *Mail
+	for rows.Next() {
+		var key, value string
+		if err := rows.Scan(&key, &value); err != nil {
+			return nil, err
+		}
+		var target any
+		switch key {
+		case "retention":
+			target, haveRetention = &cur.Retention, true
+		case "mail":
+			target, haveMail = &cur.Mail, true
+		case "general":
+			target = &cur.General
+		case "authentication":
+			target = &cur.Authentication
+		case "security":
+			target = &cur.Security
+		case "storage":
+			target = &cur.Storage
+			// Before the retention section existed, the export lifetime
+			// was part of the storage section.
+			var legacy struct {
+				ExportTTLHours int `json:"export_ttl_hours"`
+			}
+			if json.Unmarshal([]byte(value), &legacy) == nil && legacy.ExportTTLHours > 0 && !haveRetention {
+				cur.Retention.ExportHours = legacy.ExportTTLHours
+			}
+		case "notifications":
+			target = &cur.Notifications
+			// Before the mail module, the delivery settings were part of
+			// the notifications section.
+			legacyMail = migrateLegacyMail(value)
+		case "sso":
+			target = &cur.SSO
+		case "system":
+			target = &cur.System
+		default:
+			continue
+		}
+		if err := json.Unmarshal([]byte(value), target); err != nil {
+			return nil, fmt.Errorf("settings section %q is corrupt: %w", key, err)
+		}
+	}
+	if cur.Security.TrustedProxies == nil {
+		cur.Security.TrustedProxies = []string{}
+	}
+	if cur.Security.OutboundAllow == nil {
+		cur.Security.OutboundAllow = []string{}
+	}
+	events := defaultEvents()
+	for k, v := range cur.Notifications.Events {
+		events[k] = v
+	}
+	cur.Notifications.Events = events
+	if cur.Notifications.Recipients == nil {
+		cur.Notifications.Recipients = []string{}
+	}
+	if !haveMail && legacyMail != nil {
+		cur.Mail = *legacyMail
+	}
+	if cur.SSO.Rules == nil {
+		cur.SSO.Rules = []SSORule{}
+	}
+	s.current = cur
+	s.retentionStored = haveRetention
+	return s, rows.Err()
+}
+
+// Get returns the effective settings including environment overrides.
+func (s *Service) Get() All {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	a := s.current
+	a.Security.TrustedProxies = append([]string{}, a.Security.TrustedProxies...)
+	a.Security.OutboundAllow = append([]string{}, a.Security.OutboundAllow...)
+	if s.cfg.OutboundAllowSet {
+		a.Security.OutboundAllow = make([]string, 0, len(s.cfg.OutboundAllow))
+		for _, p := range s.cfg.OutboundAllow {
+			a.Security.OutboundAllow = append(a.Security.OutboundAllow, p.String())
+		}
+	}
+	if s.cfg.ExternalURL != "" {
+		a.General.ExternalURL = s.cfg.ExternalURL
+	}
+	if s.cfg.TrustedProxiesSet {
+		a.Security.TrustedProxies = make([]string, 0, len(s.cfg.TrustedProxies))
+		for _, p := range s.cfg.TrustedProxies {
+			a.Security.TrustedProxies = append(a.Security.TrustedProxies, p.String())
+		}
+	}
+	return a
+}
+
+// Locked lists settings fields that are controlled by environment variables.
+func (s *Service) Locked() []string {
+	var out []string
+	if s.cfg.ExternalURL != "" {
+		out = append(out, "general.external_url")
+	}
+	if s.cfg.TrustedProxiesSet {
+		out = append(out, "security.trusted_proxies")
+	}
+	if s.cfg.OutboundAllowSet {
+		out = append(out, "security.outbound_allow")
+	}
+	return out
+}
+
+// UpdateSection validates and stores one editable section. It returns the
+// names of changed fields for auditing.
+func (s *Service) UpdateSection(ctx context.Context, section string, raw json.RawMessage) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.current
+	var before, after any
+	var target any
+	switch section {
+	case "general":
+		before, target = next.General, &next.General
+	case "authentication":
+		before, target = next.Authentication, &next.Authentication
+	case "security":
+		before, target = next.Security, &next.Security
+	case "storage":
+		before, target = next.Storage, &next.Storage
+	case "retention":
+		before, target = next.Retention, &next.Retention
+	case "notifications":
+		before, target = next.Notifications, &next.Notifications
+	case "mail":
+		before, target = next.Mail, &next.Mail
+	case "sso":
+		before, target = next.SSO, &next.SSO
+	default:
+		return nil, &ValidationError{Fields: map[string]string{"section": "unknown or not editable"}}
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(target); err != nil {
+		return nil, &ValidationError{Fields: map[string]string{"body": "invalid JSON or unknown field"}}
+	}
+	if err := validate(section, &next, s.cfg); err != nil {
+		return nil, err
+	}
+	switch section {
+	case "general":
+		after = next.General
+	case "authentication":
+		after = next.Authentication
+	case "security":
+		after = next.Security
+	case "storage":
+		after = next.Storage
+	case "retention":
+		after = next.Retention
+	case "notifications":
+		after = next.Notifications
+	case "mail":
+		after = next.Mail
+	case "sso":
+		after = next.SSO
+	}
+	changed := diffFields(before, after)
+	if err := s.persist(ctx, section, after); err != nil {
+		return nil, err
+	}
+	if section == "retention" {
+		s.retentionStored = true
+	}
+	s.current = next
+	return changed, nil
+}
+
+// UpdateSSORules replaces the single sign-on rules (renamed groups or
+// roles at the provider) without touching the other SSO settings.
+func (s *Service) UpdateSSORules(ctx context.Context, rules []SSORule) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.current.SSO
+	next.Rules = append([]SSORule(nil), rules...)
+	if err := s.persist(ctx, "sso", next); err != nil {
+		return err
+	}
+	s.current.SSO = next
+	return nil
+}
+
+// UpdateSystem mutates the internal system section.
+func (s *Service) UpdateSystem(ctx context.Context, fn func(*System)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sys := s.current.System
+	fn(&sys)
+	if err := s.persist(ctx, "system", sys); err != nil {
+		return err
+	}
+	s.current.System = sys
+	return nil
+}
+
+// ApplyInitialSetup stores setup values within an existing transaction and
+// updates the cache after commit via the returned function.
+func (s *Service) ApplyInitialSetup(ctx context.Context, tx *sql.Tx, externalURL, timezone, language string, repoEncryption bool) (func(), error) {
+	s.mu.RLock()
+	next := s.current
+	s.mu.RUnlock()
+	if next.System.Initialized {
+		return nil, errors.New("already initialized")
+	}
+	next.General.ExternalURL = externalURL
+	next.General.DefaultTimezone = timezone
+	if language != "" {
+		next.General.DefaultLanguage = language
+	}
+	next.Storage.RepositoryEncryptionDefault = repoEncryption
+	next.System.Initialized = true
+	next.System.InitializedAt = dbtime.Now()
+	if err := validate("general", &next, s.cfg); err != nil {
+		return nil, err
+	}
+	now := dbtime.Now()
+	for key, v := range map[string]any{"general": next.General, "storage": next.Storage, "system": next.System} {
+		b, _ := json.Marshal(v)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO settings(key, value_json, updated_at) VALUES (?, ?, ?)
+			ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`, key, string(b), now); err != nil {
+			return nil, err
+		}
+	}
+	return func() {
+		s.mu.Lock()
+		s.current = next
+		s.mu.Unlock()
+	}, nil
+}
+
+func (s *Service) persist(ctx context.Context, key string, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT INTO settings(key, value_json, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+		key, string(b), dbtime.Now())
+	return err
+}
+
+func validate(section string, a *All, cfg config.Config) error {
+	f := map[string]string{}
+	rng := func(name string, v, lo, hi int) {
+		if v < lo || v > hi {
+			f[name] = fmt.Sprintf("must be between %d and %d", lo, hi)
+		}
+	}
+	switch section {
+	case "general":
+		g := &a.General
+		g.ApplicationName = strings.TrimSpace(g.ApplicationName)
+		if g.ApplicationName == "" || len(g.ApplicationName) > 80 {
+			f["application_name"] = "required, at most 80 characters"
+		}
+		if g.ExternalURL != "" && cfg.ExternalURL == "" {
+			n, err := config.NormalizeExternalURL(g.ExternalURL)
+			if err != nil {
+				f["external_url"] = err.Error()
+			}
+			g.ExternalURL = n
+		}
+		if _, err := time.LoadLocation(g.DefaultTimezone); err != nil || g.DefaultTimezone == "" || g.DefaultTimezone == "Local" {
+			f["default_timezone"] = "unknown IANA time zone"
+		}
+		if g.DefaultLanguage != "de" && g.DefaultLanguage != "en" {
+			f["default_language"] = "must be de or en"
+		}
+		rng("default_retention", g.DefaultRetention, 1, 1000)
+		if g.DefaultCompression != "fast" && g.DefaultCompression != "balanced" && g.DefaultCompression != "maximum" {
+			f["default_compression"] = "must be fast, balanced or maximum"
+		}
+		if g.DefaultHashing != "balanced" && g.DefaultHashing != "strict" {
+			f["default_hashing"] = "must be balanced or strict"
+		}
+		rng("default_bandwidth_mbps", g.DefaultBandwidthMBps, 0, 100000)
+		rng("max_jobs_per_server", g.MaxJobsPerServer, 1, 4)
+		rng("max_jobs_global", g.MaxJobsGlobal, 1, 16)
+		if g.DockerProfileRoot != "" && (!strings.HasPrefix(g.DockerProfileRoot, "/") || path.Clean(g.DockerProfileRoot) != g.DockerProfileRoot) {
+			f["docker_profile_root"] = "must be empty or an absolute path"
+		}
+	case "authentication":
+		x := a.Authentication
+		rng("password_min_length", x.PasswordMinLength, 8, 128)
+		rng("session_idle_hours", x.SessionIdleHours, 1, 24*7)
+		rng("session_absolute_days", x.SessionAbsoluteDays, 1, 90)
+		rng("step_up_minutes", x.StepUpMinutes, 1, 60)
+		rng("login_max_failures", x.LoginMaxFailures, 3, 100)
+		rng("login_window_minutes", x.LoginWindowMinutes, 1, 1440)
+		if x.SessionIdleHours > x.SessionAbsoluteDays*24 {
+			f["session_idle_hours"] = "must not exceed the absolute timeout"
+		}
+	case "security":
+		x := &a.Security
+		if x.TrustedProxies == nil {
+			x.TrustedProxies = []string{}
+		}
+		if _, err := config.ParseCIDRList(strings.Join(x.TrustedProxies, ",")); err != nil {
+			f["trusted_proxies"] = err.Error()
+		}
+		if x.OutboundAllow == nil {
+			x.OutboundAllow = []string{}
+		}
+		if err := config.ValidateOutboundAllow(x.OutboundAllow); err != nil {
+			f["outbound_allow"] = err.Error()
+		}
+		rng("privileged_idle_minutes", x.PrivilegedIdleMinutes, 5, 240)
+		rng("privileged_absolute_minutes", x.PrivilegedAbsoluteMinutes, 15, 24*60)
+		if x.PrivilegedIdleMinutes > x.PrivilegedAbsoluteMinutes {
+			f["privileged_idle_minutes"] = "must not exceed the absolute timeout"
+		}
+	case "storage":
+		x := a.Storage
+		rng("warning_free_percent", x.WarningFreePercent, 1, 90)
+		rng("critical_free_percent", x.CriticalFreePercent, 1, 90)
+		rng("verify_interval_days", x.VerifyIntervalDays, 0, 365)
+		if x.CriticalFreePercent >= x.WarningFreePercent {
+			f["critical_free_percent"] = "must be lower than the warning threshold"
+		}
+		rng("restore_test_days", x.RestoreTestDays, 0, 3650)
+	case "retention":
+		x := a.Retention
+		for name, v := range map[string]int{"audit_days": x.AuditDays, "run_history_days": x.RunHistoryDays,
+			"restore_history_days": x.RestoreHistoryDays, "notification_days": x.NotificationDays,
+			"deleted_point_days": x.DeletedPointDays, "directory_cache_days": x.DirectoryCacheDays,
+			"application_log_days": x.ApplicationLogDays, "mail_log_days": x.MailLogDays} {
+			rng(name, v, 0, 3650)
+		}
+		rng("export_hours", x.ExportHours, 0, 24*365)
+	case "notifications":
+		x := &a.Notifications
+		if x.Enabled && len(x.Recipients) == 0 {
+			f["recipients"] = "add at least one recipient"
+		}
+		if len(x.Recipients) > 20 {
+			f["recipients"] = "at most 20 recipients"
+		}
+		for _, r := range x.Recipients {
+			if !validMail(r) {
+				f["recipients"] = "invalid e-mail address: " + r
+			}
+		}
+		if x.Events == nil {
+			x.Events = defaultEvents()
+		}
+		for k := range x.Events {
+			if !knownEvent(k) {
+				f["events"] = "unknown event " + k
+			}
+		}
+	case "mail":
+		validateMail(&a.Mail, f)
+	}
+	if section == "sso" {
+		validateSSO(&a.SSO, f)
+	}
+	if len(f) > 0 {
+		return &ValidationError{Fields: f}
+	}
+	return nil
+}
+
+var groupPathPattern = regexp.MustCompile(`^/?[^\x00-\x1f]{1,500}$`)
+
+func validateSSO(x *SSO, f map[string]string) {
+	x.Issuer = strings.TrimRight(strings.TrimSpace(x.Issuer), "/")
+	x.ClientID = strings.TrimSpace(x.ClientID)
+	x.ButtonLabel = strings.TrimSpace(x.ButtonLabel)
+	if x.Rules == nil {
+		x.Rules = []SSORule{}
+	}
+	if x.Issuer != "" {
+		u, err := url.Parse(x.Issuer)
+		if err != nil || u.Host == "" || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && !(u.Scheme == "http" && isLoopback(u.Hostname()))) {
+			f["issuer"] = "https:// URL of the issuer"
+		}
+	}
+	if len(x.ClientID) > 200 {
+		f["client_id"] = "at most 200 characters"
+	}
+	if len([]rune(x.ButtonLabel)) > 60 {
+		f["button_label"] = "at most 60 characters"
+	}
+	if x.Enabled {
+		if x.Issuer == "" {
+			f["issuer"] = "required"
+		}
+		if x.ClientID == "" {
+			f["client_id"] = "required"
+		}
+		if x.ClientSecretEnc == "" {
+			f["client_secret"] = "required"
+		}
+		if len(x.Rules) == 0 {
+			f["rules"] = "add at least one rule"
+		}
+	}
+	if x.AutoRedirect && !x.Enabled {
+		x.AutoRedirect = false
+	}
+	if len(x.Rules) > 200 {
+		f["rules"] = "at most 200 rules"
+	}
+	seen := map[string]bool{}
+	for i, r := range x.Rules {
+		r.Value = strings.TrimSpace(r.Value)
+		r.ID = strings.TrimSpace(r.ID)
+		key := fmt.Sprintf("rules.%d", i)
+		switch r.Type {
+		case "group":
+			if !groupPathPattern.MatchString(r.Value) {
+				f[key] = "invalid group"
+			}
+		case "role", "realm_role":
+			r.Subgroups = false
+			if r.Value == "" || len(r.Value) > 255 || strings.ContainsAny(r.Value, "\x00\r\n") {
+				f[key] = "invalid role"
+			}
+		default:
+			f[key] = "type must be group, role or realm_role"
+		}
+		if len(r.ID) > 100 {
+			f[key] = "invalid id"
+		}
+		switch r.Role {
+		case "administrator", "operator", "viewer":
+		default:
+			f[key] = "role must be administrator, operator or viewer"
+		}
+		k := r.Type + "\x00" + r.Value + "\x00" + r.Role
+		if seen[k] {
+			f[key] = "duplicate rule"
+		}
+		seen[k] = true
+		x.Rules[i] = r
+	}
+}
+
+func isLoopback(h string) bool { return h == "localhost" || h == "127.0.0.1" || h == "::1" }
+
+func diffFields(before, after any) []string {
+	var b, a map[string]any
+	bb, _ := json.Marshal(before)
+	ab, _ := json.Marshal(after)
+	json.Unmarshal(bb, &b)
+	json.Unmarshal(ab, &a)
+	var out []string
+	for k, v := range a {
+		if fmt.Sprint(b[k]) != fmt.Sprint(v) {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func defaultEvents() map[string]bool {
+	m := map[string]bool{}
+	for _, e := range NotificationEvents {
+		m[e] = true
+	}
+	return m
+}
+
+func knownEvent(e string) bool {
+	for _, x := range NotificationEvents {
+		if x == e {
+			return true
+		}
+	}
+	return false
+}
+
+// validMail is a conservative syntax check (no display names, no spaces,
+// no header injection).
+var tenantPattern = regexp.MustCompile(`^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+)$`)
+
+// validTenant accepts a Microsoft Entra tenant ID or domain.
+func validTenant(s string) bool { return tenantPattern.MatchString(s) }
+
+func validMail(s string) bool {
+	at := strings.LastIndexByte(s, '@')
+	return len(s) <= 254 && at > 0 && at < len(s)-3 && !strings.ContainsAny(s, " <>\r\n,;\"") && strings.Contains(s[at:], ".")
+}
+
+// UpdateMail changes fields of the mail section that the module sets
+// itself (connection state, check result) without validation of the form.
+func (s *Service) UpdateMail(ctx context.Context, fn func(*Mail)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.current.Mail
+	fn(&next)
+	if err := s.persist(ctx, "mail", next); err != nil {
+		return err
+	}
+	s.current.Mail = next
+	return nil
+}
+
+var datePattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+
+func validateMail(x *Mail, f map[string]string) {
+	trim := func(p *string) { *p = strings.TrimSpace(*p) }
+	for _, p := range []*string{&x.FromAddress, &x.FromName, &x.ReplyTo, &x.SMTPHost, &x.SMTPUsername, &x.AppTenant, &x.AppClientID,
+		&x.AppObjectID, &x.AccountClientID, &x.AccountSMTPHost} {
+		trim(p)
+	}
+	switch x.Mode {
+	case "off", "simulation", "live":
+	default:
+		f["mode"] = "must be off, simulation or live"
+	}
+	if x.FromAddress != "" && !validMail(x.FromAddress) {
+		f["from_address"] = "invalid e-mail address"
+	}
+	if len(x.FromName) > 100 || strings.ContainsAny(x.FromName, "\r\n") {
+		f["from_name"] = "at most 100 characters"
+	}
+	if !x.ReplyToEnabled {
+		x.ReplyTo = ""
+	} else if !validMail(x.ReplyTo) {
+		f["reply_to"] = "invalid e-mail address"
+	}
+	for name, v := range map[string]string{"smtp_password_expires": x.SMTPPasswordExpires, "app_secret_expires": x.AppSecretExpires,
+		"account_secret_expires": x.AccountSecretExpires} {
+		if v != "" && !datePattern.MatchString(v) {
+			f[name] = "date YYYY-MM-DD"
+		}
+	}
+	hostOK := func(h string) bool { return h != "" && len(h) <= 253 && !strings.ContainsAny(h, " /\\:@") }
+	switch x.Transport {
+	case "smtp":
+		if x.SMTPPort < 1 || x.SMTPPort > 65535 {
+			f["smtp_port"] = "must be between 1 and 65535"
+		}
+		switch x.SMTPEncryption {
+		case "starttls", "tls", "none":
+		default:
+			f["smtp_encryption"] = "must be starttls, tls or none"
+		}
+		if !x.SMTPAuth {
+			x.SMTPUsername, x.SMTPPasswordEnc, x.SMTPPasswordExpires = "", "", ""
+		} else if x.SMTPEncryption == "none" {
+			f["smtp_encryption"] = "sign-in requires TLS or STARTTLS"
+		}
+		if x.Mode != "off" && !hostOK(x.SMTPHost) {
+			f["smtp_host"] = "required"
+		}
+		if x.SMTPAuth && x.SMTPUsername == "" {
+			f["smtp_username"] = "required"
+		}
+	case "m365_app":
+		if x.AppTenant != "" && !validTenant(x.AppTenant) {
+			f["app_tenant"] = "tenant ID (GUID) or primary domain"
+		}
+		if len(x.AppClientID) > 200 {
+			f["app_client_id"] = "at most 200 characters"
+		}
+		if len(x.AppObjectID) > 200 {
+			f["app_object_id"] = "at most 200 characters"
+		}
+		if x.Mode != "off" && (x.AppTenant == "" || x.AppClientID == "") {
+			f["app_client_id"] = "required"
+		}
+	case "ms_account":
+		switch x.AccountType {
+		case "organizations", "consumers", "common":
+		default:
+			f["account_type"] = "must be organizations, consumers or common"
+		}
+		switch x.AccountRoute {
+		case "graph", "smtp":
+		default:
+			f["account_route"] = "must be graph or smtp"
+		}
+		if x.AccountRoute == "smtp" && !hostOK(x.AccountSMTPHost) {
+			f["account_smtp_host"] = "required"
+		}
+		if len(x.AccountClientID) > 200 {
+			f["account_client_id"] = "at most 200 characters"
+		}
+	default:
+		f["transport"] = "must be smtp, m365_app or ms_account"
+	}
+	if x.Transport != "ms_account" || x.AccountRefreshEnc == "" {
+		// The connected account is the sender.
+	} else if x.AccountAddress != "" {
+		x.FromAddress = x.AccountAddress
+	}
+	if x.Mode != "off" && x.FromAddress == "" {
+		f["from_address"] = "required"
+	}
+	if x.Mode == "live" && !x.Verified() {
+		f["mode"] = "check the connection first"
+	}
+}
+
+// migrateLegacyMail takes the delivery settings of a notifications
+// section written before the mail module existed. SMTP keeps working
+// unchanged; the removed SMTP client-credentials variants are taken over
+// as far as possible and switched off.
+func migrateLegacyMail(raw string) *Mail {
+	var l struct {
+		Enabled        bool   `json:"enabled"`
+		Host           string `json:"host"`
+		Port           int    `json:"port"`
+		Encryption     string `json:"encryption"`
+		AuthMethod     string `json:"auth_method"`
+		Username       string `json:"username"`
+		PasswordEnc    string `json:"password_enc"`
+		OAuthTenant    string `json:"oauth_tenant"`
+		OAuthClientID  string `json:"oauth_client_id"`
+		OAuthSecretEnc string `json:"oauth_secret_enc"`
+		From           string `json:"from"`
+	}
+	if json.Unmarshal([]byte(raw), &l) != nil || (l.Host == "" && l.From == "") {
+		return nil
+	}
+	m := Defaults("UTC").Mail
+	m.FromAddress = l.From
+	switch l.AuthMethod {
+	case "oauth2_microsoft":
+		m.Transport, m.AppTenant, m.AppClientID, m.AppSecretEnc = "m365_app", l.OAuthTenant, l.OAuthClientID, l.OAuthSecretEnc
+		if l.Username != "" {
+			m.FromAddress = l.Username
+		}
+	default:
+		m.Transport, m.SMTPHost, m.SMTPEncryption = "smtp", l.Host, l.Encryption
+		if l.Port > 0 {
+			m.SMTPPort = l.Port
+		}
+		if l.AuthMethod == "" || l.AuthMethod == "password" {
+			m.SMTPAuth = l.Username != ""
+			m.SMTPUsername, m.SMTPPasswordEnc = l.Username, l.PasswordEnc
+			if l.Enabled {
+				// The configuration was in use: it stays live.
+				m.Mode = "live"
+				m.CheckedHash = m.DeliveryHash()
+				m.CheckedAt = dbtime.Now()
+			}
+		}
+	}
+	if m.SMTPEncryption == "" {
+		m.SMTPEncryption = "starttls"
+	}
+	return &m
+}

@@ -1,0 +1,353 @@
+//go:build integration
+
+package integration
+
+import (
+	"bytes"
+	"cloudbackupmanager/internal/netguard"
+	"cloudbackupmanager/internal/sso"
+	"context"
+	"encoding/json"
+	"html"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/cookiejar"
+	"net/url"
+	"os"
+	"os/exec"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"cloudbackupmanager/internal/audit"
+	"cloudbackupmanager/internal/auth"
+	"cloudbackupmanager/internal/config"
+	"cloudbackupmanager/internal/docker"
+	"cloudbackupmanager/internal/engine"
+	"cloudbackupmanager/internal/httpapi"
+	"cloudbackupmanager/internal/jobs"
+	"cloudbackupmanager/internal/notify"
+	"cloudbackupmanager/internal/privsession"
+	"cloudbackupmanager/internal/repo"
+	"cloudbackupmanager/internal/repokeys"
+	"cloudbackupmanager/internal/servers"
+	"cloudbackupmanager/internal/settings"
+	"cloudbackupmanager/internal/testutil"
+	"cloudbackupmanager/internal/users"
+)
+
+const ssoApp = "http://localhost:18091"
+
+type realmInfo struct {
+	Issuer       string            `json:"issuer"`
+	ClientSecret string            `json:"client_secret"`
+	Users        map[string]string `json:"users"`
+	Groups       map[string]string `json:"groups"`
+	Client       string            `json:"client"`
+	Roles        map[string]string `json:"roles"`
+}
+
+// browser follows redirects and keeps cookies like a web browser.
+type browser struct {
+	t    *testing.T
+	c    *http.Client
+	csrf string
+}
+
+func newBrowser(t *testing.T) *browser {
+	jar, _ := cookiejar.New(nil)
+	return &browser{t: t, c: &http.Client{Jar: jar, Timeout: 30 * time.Second}}
+}
+
+var formAction = regexp.MustCompile(`<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"`)
+
+// get loads a URL; if the Keycloak login form appears it signs in.
+func (b *browser) login(start, user string) *url.URL {
+	b.t.Helper()
+	resp, err := b.c.Get(start)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if m := formAction.FindSubmatch(body); m != nil {
+		resp, err = b.c.PostForm(html.UnescapeString(string(m[1])), url.Values{"username": {user}, "password": {"Test-Pass-1"}})
+		if err != nil {
+			b.t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}
+	return resp.Request.URL
+}
+
+func (b *browser) api(method, path string, body any) (int, map[string]any) {
+	b.t.Helper()
+	var r io.Reader
+	if body != nil {
+		raw, _ := json.Marshal(body)
+		r = bytes.NewReader(raw)
+	}
+	req, _ := http.NewRequest(method, ssoApp+path, r)
+	req.Header.Set("X-CBM-Request", "1")
+	req.Header.Set("Content-Type", "application/json")
+	if b.csrf != "" {
+		req.Header.Set("X-CSRF-Token", b.csrf)
+	}
+	resp, err := b.c.Do(req)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var m map[string]any
+	json.NewDecoder(resp.Body).Decode(&m)
+	return resp.StatusCode, m
+}
+
+func (b *browser) session() map[string]any {
+	_, m := b.api("GET", "/api/v1/auth/session", nil)
+	if tok, _ := m["csrf_token"].(string); tok != "" {
+		b.csrf = tok
+	}
+	return m
+}
+
+func kcAdmin(t *testing.T, kc, method, path string, body any) int {
+	t.Helper()
+	form := url.Values{"grant_type": {"password"}, "client_id": {"admin-cli"}, "username": {"admin"}, "password": {"admin"}}
+	resp, err := http.PostForm(kc+"/realms/master/protocol/openid-connect/token", form)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tok struct {
+		AccessToken string `json:"access_token"`
+	}
+	json.NewDecoder(resp.Body).Decode(&tok)
+	resp.Body.Close()
+	var r io.Reader
+	if body != nil {
+		raw, _ := json.Marshal(body)
+		r = bytes.NewReader(raw)
+	}
+	req, _ := http.NewRequest(method, kc+"/admin/realms/cbm-test"+path, r)
+	req.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+// TestSingleSignOn runs the OpenID Connect sign-in against a real Keycloak
+// (CBM_KEYCLOAK_URL, admin/admin): account creation, rules, directory,
+// re-authentication, logout, session checks and back-channel logout.
+func TestSingleSignOn(t *testing.T) {
+	kc := os.Getenv("CBM_KEYCLOAK_URL")
+	if kc == "" {
+		t.Skip("CBM_KEYCLOAK_URL not set")
+	}
+	out, err := exec.Command("python3", "../e2e/keycloak_realm.py", kc, ssoApp).Output()
+	if err != nil {
+		t.Fatalf("realm setup: %v", err)
+	}
+	var realm realmInfo
+	json.Unmarshal(out, &realm)
+
+	testutil.FastArgon2(t)
+	db := testutil.DB(t)
+	cfg := config.Config{DataDir: t.TempDir(), DefaultTimezone: "UTC", InsecureCookies: true}
+	st, _ := settings.Load(context.Background(), db, cfg)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	box := testutil.Box(t)
+	us := users.NewStore(db)
+	rec := audit.NewRecorder(db, log)
+	priv := privsession.NewStore(func() (time.Duration, time.Duration) { return time.Hour, 4 * time.Hour })
+	d := httpapi.Deps{Config: cfg, DB: db, Log: log, Box: box, Settings: st, Users: us, Sessions: auth.NewSessionStore(db),
+		Throttle: auth.NewThrottle(db), Recovery: auth.NewRecoveryCodes(db, box), Passkeys: auth.NewPasskeys(db, us),
+		Audit: rec, Servers: servers.NewService(servers.NewStore(db, box), priv, rec, log), Priv: priv, Jobs: jobs.NewStore(db),
+		Docker: docker.NewStore(db), Keys: repokeys.New(db, box), SchemaVersion: 1, Started: time.Now()}
+	d.Engine = engine.New(engine.NewStore(db), d.Jobs, d.Servers, repo.New(t.TempDir()), rec, st, log)
+	d.Notifier = notify.New(db, st, box, log)
+	// Outgoing calls go through the address guard as in the server.
+	guard := netguard.New(nil)
+	d.SSO = sso.New(st, box, db, log)
+	d.SSO.HTTP = guard.Client(15 * time.Second)
+	l, err := net.Listen("tcp", "127.0.0.1:18091")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: httpapi.New(d)}
+	go srv.Serve(l)
+	defer srv.Close()
+
+	admin := newBrowser(t)
+	if code, m := admin.api("POST", "/api/v1/setup", map[string]any{"username": "admin", "display_name": "Admin", "password": "correct horse battery",
+		"external_url": ssoApp, "timezone": "UTC", "language": "en"}); code != 200 {
+		t.Fatalf("setup: %d %v", code, m)
+	}
+	admin.session()
+	ssoCfg := map[string]any{"enabled": true, "issuer": realm.Issuer, "client_id": "cbm", "client_secret": realm.ClientSecret,
+		"button_label": "", "auto_redirect": false, "link_by_username": false, "directory": true,
+		"rules": []map[string]any{
+			{"type": "group", "value": "/Company/IT", "id": realm.Groups["IT"], "subgroups": true, "role": "viewer"},
+			{"type": "role", "value": "backup-admin", "role": "administrator"},
+			{"type": "role", "value": "backup-operator", "role": "operator"},
+		}}
+	// The identity provider runs on this machine: refused until loopback
+	// targets are allowed (development switch).
+	if code, m := admin.api("POST", "/api/v1/sso/test", ssoCfg); code != http.StatusBadGateway || m["error"].(map[string]any)["detail"].(map[string]any)["reason"] != "SSO_TARGET_BLOCKED" {
+		t.Fatalf("loopback provider not refused: %d %v", code, m)
+	}
+	guard.AllowLoopback = true
+	if code, m := admin.api("POST", "/api/v1/sso/test", ssoCfg); code != 200 || m["end_session_endpoint"] == "" {
+		t.Fatalf("discovery test: %d %v", code, m)
+	}
+	// Groups and roles can be read before anything is saved.
+	if code, m := admin.api("POST", "/api/v1/sso/directory", ssoCfg); code != 200 || len(m["entries"].([]any)) == 0 || len(m["warnings"].([]any)) != 0 {
+		t.Fatalf("directory of unsaved settings: %d %v", code, m)
+	}
+	if code, m := admin.api("POST", "/api/v1/sso/test", ssoCfg); code != 200 || m["directory"].(map[string]any)["groups"].(float64) < 4 {
+		t.Fatalf("test with directory: %d %v", code, m)
+	}
+	if code, m := admin.api("PATCH", "/api/v1/settings/sso", ssoCfg); code != 200 {
+		t.Fatalf("save sso: %d %v", code, m)
+	}
+	if _, m := admin.api("GET", "/api/v1/settings", nil); m["sso"].(map[string]any)["has_client_secret"] != true {
+		t.Fatalf("secret not stored: %v", m["sso"])
+	}
+
+	// Directory: groups (with subgroups) and client roles of the realm.
+	code, m := admin.api("GET", "/api/v1/sso/directory", nil)
+	have := map[string]bool{}
+	for _, e := range m["entries"].([]any) {
+		x := e.(map[string]any)
+		have[x["type"].(string)+":"+x["value"].(string)] = true
+	}
+	if code != 200 || !have["group:/Company/IT/Support"] || !have["role:backup-admin"] || len(m["warnings"].([]any)) != 0 {
+		t.Fatalf("directory: %d %v", code, m)
+	}
+
+	// alice: IT group (viewer) and the client role backup-admin → administrator.
+	alice := newBrowser(t)
+	if u := alice.login(ssoApp+"/api/v1/auth/oidc/start?return=/jobs", "alice"); u.Path != "/jobs" {
+		t.Fatalf("alice landed at %s", u)
+	}
+	s := alice.session()
+	user := s["user"].(map[string]any)
+	if s["authenticated"] != true || user["role"] != "administrator" || user["sso"] != true || user["display_name"] != "Alice Admin" || user["username"] != "alice" {
+		t.Fatalf("alice session: %v", s)
+	}
+	// Local password functions are not available for the account.
+	if code, m := alice.api("POST", "/api/v1/account/password", map[string]string{"current_password": "x", "new_password": "y"}); code != 409 || m["error"].(map[string]any)["code"] != "SSO_MANAGED" {
+		t.Fatalf("password change of sso account: %d %v", code, m)
+	}
+	// dave: only the subgroup → viewer; bob: client role of his group →
+	// operator; carol: refused.
+	dave := newBrowser(t)
+	dave.login(ssoApp+"/api/v1/auth/oidc/start", "dave")
+	if r := dave.session()["user"].(map[string]any)["role"]; r != "viewer" {
+		t.Fatalf("dave: %v", r)
+	}
+	bob := newBrowser(t)
+	bob.login(ssoApp+"/api/v1/auth/oidc/start", "bob")
+	if r := bob.session()["user"].(map[string]any)["role"]; r != "operator" {
+		t.Fatalf("bob: %v", r)
+	}
+	carol := newBrowser(t)
+	if u := carol.login(ssoApp+"/api/v1/auth/oidc/start", "carol"); u.Query().Get("sso_error") != "SSO_NO_ACCESS" {
+		t.Fatalf("carol: %s", u)
+	}
+	if carol.session()["authenticated"] == true {
+		t.Fatal("carol signed in")
+	}
+	var n int
+	db.QueryRow(`SELECT COUNT(*) FROM users WHERE oidc_subject IS NOT NULL`).Scan(&n)
+	if n != 3 {
+		t.Fatalf("accounts created: %d", n)
+	}
+
+	// Re-authentication: a fresh sign-in at the provider (prompt=login).
+	if u := alice.login(ssoApp+"/api/v1/auth/oidc/start?purpose=stepup", "alice"); u.Path != "/auth/done" || u.Query().Get("result") != "ok" {
+		t.Fatalf("step-up: %s", u)
+	}
+	if alice.session()["step_up_valid"] != true {
+		t.Fatal("step-up not recorded")
+	}
+
+	// A group renamed at the provider keeps its rule (found by ID).
+	if c := kcAdmin(t, kc, "PUT", "/groups/"+realm.Groups["IT"], map[string]string{"name": "IT-Team"}); c != 204 {
+		t.Fatalf("rename group: %d", c)
+	}
+	admin.api("GET", "/api/v1/sso/directory?refresh=1", nil)
+	if r := st.Get().SSO.Rules[0]; r.Value != "/Company/IT-Team" {
+		t.Fatalf("rule not renamed: %+v", r)
+	}
+
+	// Back-channel logout: ending dave's sessions at the provider ends
+	// them here immediately.
+	if c := kcAdmin(t, kc, "POST", "/users/"+realm.Users["dave"]+"/logout", nil); c != 204 {
+		t.Fatalf("keycloak logout: %d", c)
+	}
+	if dave.session()["authenticated"] == true {
+		t.Fatal("back-channel logout did not end dave's session")
+	}
+
+	// Periodic check: a disabled account and a removed permission end the
+	// session at the next check; a changed role is applied.
+	httpapi.SSOCheckInterval = 0
+	defer func() { httpapi.SSOCheckInterval = 5 * time.Minute }()
+	kcAdmin(t, kc, "PUT", "/users/"+realm.Users["bob"], map[string]any{"enabled": false})
+	if bob.session()["authenticated"] == true {
+		t.Fatal("disabled account still signed in")
+	}
+	kcAdmin(t, kc, "DELETE", "/users/"+realm.Users["alice"]+"/role-mappings/clients/"+realm.Client, []map[string]string{{"id": realm.Roles["backup-admin"], "name": "backup-admin"}})
+	if r := alice.session()["user"].(map[string]any)["role"]; r != "viewer" {
+		t.Fatalf("role change not applied: %v", r)
+	}
+	kcAdmin(t, kc, "DELETE", "/users/"+realm.Users["alice"]+"/groups/"+realm.Groups["IT"], nil)
+	if alice.session()["authenticated"] == true {
+		t.Fatal("alice still signed in without permission")
+	}
+	kcAdmin(t, kc, "PUT", "/users/"+realm.Users["alice"]+"/groups/"+realm.Groups["IT"], nil)
+	alice = newBrowser(t)
+	alice.login(ssoApp+"/api/v1/auth/oidc/start", "alice")
+	if alice.session()["authenticated"] != true {
+		t.Fatal("alice cannot sign in again")
+	}
+
+	// Logout ends the provider session too (RP-initiated logout).
+	httpapi.SSOCheckInterval = 5 * time.Minute
+	code, m = alice.api("POST", "/api/v1/auth/logout", nil)
+	redirect, _ := m["redirect"].(string)
+	if code != 200 || !strings.HasPrefix(redirect, realm.Issuer+"/protocol/openid-connect/logout?") || !strings.Contains(redirect, "id_token_hint=") {
+		t.Fatalf("logout: %d %v", code, m)
+	}
+	resp, err := alice.c.Get(redirect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.Request.URL.String() != ssoApp+"/login?logged_out=1" {
+		t.Fatalf("after provider logout: %s", resp.Request.URL)
+	}
+
+	// Local accounts keep working; SSO users cannot use the password login.
+	local := newBrowser(t)
+	if code, _ := local.api("POST", "/api/v1/auth/login", map[string]string{"username": "alice", "password": ""}); code != 401 {
+		t.Fatalf("password login of sso account: %d", code)
+	}
+	if code, _ := local.api("POST", "/api/v1/auth/login", map[string]string{"username": "admin", "password": "correct horse battery"}); code != 200 {
+		t.Fatalf("local admin: %d", code)
+	}
+	// A forged back-channel request is refused.
+	resp, _ = http.PostForm(ssoApp+"/api/v1/auth/oidc/backchannel-logout", url.Values{"logout_token": {"eyJhbGciOiJub25lIn0.e30."}})
+	if resp.StatusCode != 400 {
+		t.Fatalf("forged logout token: %d", resp.StatusCode)
+	}
+}

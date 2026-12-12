@@ -1,0 +1,14 @@
+# Only sources are needed; dependencies and outputs are rebuilt in the image.
+.git
+.gitignore
+tests
+deploy
+*.md
+web/node_modules
+web/dist
+internal/webui/dist/*
+!internal/webui/dist/.keep
+internal/helperbin/bin/*
+!internal/helperbin/bin/.keep
+**/*_test.go
+**/testdata

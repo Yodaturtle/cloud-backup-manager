@@ -1,0 +1,51 @@
+# Cloud Backup Manager – example Compose file.
+#
+#   mkdir -p secrets
+#   head -c 32 /dev/urandom > secrets/app_master_key
+#   chmod 0400 secrets/app_master_key
+#   sudo chown 10001:10001 secrets/app_master_key   # user of the container
+#   docker compose up -d
+#
+# The master key encrypts every stored credential; without it the database
+# cannot be read. Keep a copy outside the backup host.
+
+name: cloud-backup-manager
+
+services:
+  cloud-backup-manager:
+    image: ghcr.io/yodaturtle/cloud-backup-manager:latest
+    # To build from source instead (repository checked out next to this file):
+    # build:
+    #   context: .
+    container_name: cloud-backup-manager
+    restart: unless-stopped
+    environment:
+      APP_TIMEZONE: UTC
+      # Public address and trusted reverse proxy; the UI shows them as locked.
+      # APP_EXTERNAL_URL: https://backup.example.org
+      # APP_TRUSTED_PROXIES: 192.0.2.10/32
+      # Optional sign-in log for fail2ban:
+      # APP_AUTH_LOG_FILE: /data/logs/auth.log
+    secrets:
+      - app_master_key
+    volumes:
+      - data:/data
+      - repository:/data/repository
+    # Bound to localhost: reach the UI through a reverse proxy with HTTPS.
+    ports:
+      - "127.0.0.1:8080:8080/tcp"
+
+secrets:
+  app_master_key:
+    file: ./secrets/app_master_key
+
+volumes:
+  data:
+  repository:
+    # Repository on a dedicated disk or NAS mount instead of the Docker
+    # default location:
+    # driver: local
+    # driver_opts:
+    #   type: none
+    #   o: bind
+    #   device: /mnt/backup-storage/cloud-backup-manager

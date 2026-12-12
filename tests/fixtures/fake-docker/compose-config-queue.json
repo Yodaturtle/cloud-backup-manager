@@ -1,0 +1,1 @@
+{"name": "queue", "services": {"worker": {"image": "example/worker:1", "env_file": [{"path": "/srv/fixture/stacks/queue/queue.env", "required": true}]}, "cache": {"image": "redis:7-alpine"}}}

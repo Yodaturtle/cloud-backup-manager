@@ -1,0 +1,182 @@
+[
+ {
+  "Id": "aaaaaaaaaaaa0000000000000000000000000000000000000000000000000001",
+  "Name": "/webapp-app",
+  "Image": "sha256:1111",
+  "State": {
+   "Status": "running"
+  },
+  "Config": {
+   "Image": "webapp:29",
+   "Env": [
+    "APP_ADMIN_PASSWORD=must-never-leak"
+   ],
+   "Labels": {
+    "com.docker.compose.project": "webapp",
+    "com.docker.compose.service": "app",
+    "com.docker.compose.project.working_dir": "/srv/fixture/stacks/webapp",
+    "com.docker.compose.project.config_files": "/srv/fixture/stacks/webapp/compose.yml,compose.override.yml",
+    "org.opencontainers.image.version": "29"
+   }
+  },
+  "HostConfig": {
+   "RestartPolicy": {
+    "Name": "unless-stopped"
+   }
+  },
+  "Mounts": [
+   {
+    "Type": "volume",
+    "Name": "webapp_data",
+    "Source": "/srv/fixture/docker-data/volumes/webapp_data/_data",
+    "Destination": "/var/www/html",
+    "Driver": "local",
+    "RW": true
+   },
+   {
+    "Type": "bind",
+    "Source": "/srv/fixture/configs/webapp/php.ini",
+    "Destination": "/usr/local/etc/php/conf.d/custom.ini",
+    "RW": false
+   },
+   {
+    "Type": "bind",
+    "Source": "/var/run/docker.sock",
+    "Destination": "/var/run/docker.sock",
+    "RW": true
+   }
+  ]
+ },
+ {
+  "Id": "bbbbbbbbbbbb0000000000000000000000000000000000000000000000000002",
+  "Name": "/webapp-db",
+  "Image": "sha256:2222",
+  "State": {
+   "Status": "running"
+  },
+  "Config": {
+   "Image": "mariadb:10.11",
+   "Env": [
+    "MARIADB_ROOT_PASSWORD=secret-root"
+   ],
+   "Labels": {
+    "com.docker.compose.project": "webapp",
+    "com.docker.compose.service": "db",
+    "com.docker.compose.project.working_dir": "/srv/fixture/stacks/webapp",
+    "com.docker.compose.project.config_files": "/srv/fixture/stacks/webapp/compose.yml,compose.override.yml"
+   }
+  },
+  "HostConfig": {
+   "RestartPolicy": {
+    "Name": "always"
+   }
+  },
+  "Mounts": [
+   {
+    "Type": "volume",
+    "Name": "webapp_db",
+    "Source": "/srv/fixture/docker-data/volumes/webapp_db/_data",
+    "Destination": "/var/lib/mysql",
+    "Driver": "local",
+    "RW": true
+   }
+  ]
+ },
+ {
+  "Id": "cccccccccccc0000000000000000000000000000000000000000000000000003",
+  "Name": "/standalone-web",
+  "Image": "sha256:3333",
+  "State": {
+   "Status": "exited"
+  },
+  "Config": {
+   "Image": "nginx:1.27",
+   "Labels": {}
+  },
+  "HostConfig": {
+   "RestartPolicy": {
+    "Name": "no"
+   }
+  },
+  "Mounts": [
+   {
+    "Type": "volume",
+    "Name": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "Source": "/srv/fixture/docker-data/volumes/anon/_data",
+    "Destination": "/cache",
+    "Driver": "local",
+    "RW": true
+   }
+  ]
+ },
+ {
+  "Id": "dddddddddddd0000000000000000000000000000000000000000000000000004",
+  "Name": "/queue-worker",
+  "Image": "sha256:dddd",
+  "State": {
+   "Status": "running"
+  },
+  "Config": {
+   "Image": "example/worker:1",
+   "Env": [
+    "RELAY_PASSWORD=must-never-leak"
+   ],
+   "Labels": {
+    "com.docker.compose.project": "queue",
+    "com.docker.compose.service": "worker",
+    "com.docker.compose.project.working_dir": "/srv/fixture/stacks/queue",
+    "com.docker.compose.project.config_files": "/srv/fixture/stacks/queue/compose.yml"
+   }
+  },
+  "HostConfig": {
+   "RestartPolicy": {
+    "Name": "unless-stopped"
+   }
+  },
+  "Mounts": [
+   {
+    "Type": "volume",
+    "Name": "queue_spool",
+    "Source": "/srv/fixture/docker-data/volumes/queue_spool/_data",
+    "Destination": "/var/spool/worker",
+    "Driver": "local",
+    "RW": true
+   }
+  ]
+ },
+ {
+  "Id": "eeeeeeeeeeee0000000000000000000000000000000000000000000000000005",
+  "Name": "/queue-cache",
+  "Image": "sha256:eeee",
+  "State": {
+   "Status": "running"
+  },
+  "Config": {
+   "Image": "redis:7-alpine",
+   "Env": [
+    "RELAY_PASSWORD=must-never-leak"
+   ],
+   "Labels": {
+    "com.docker.compose.project": "queue",
+    "com.docker.compose.service": "cache",
+    "com.docker.compose.project.working_dir": "/srv/fixture/stacks/queue",
+    "com.docker.compose.project.config_files": "/srv/fixture/stacks/queue/compose.yml"
+   }
+  },
+  "HostConfig": {
+   "RestartPolicy": {
+    "Name": "unless-stopped"
+   }
+  },
+  "Mounts": [
+   {
+    "Type": "volume",
+    "Name": "queue_cache",
+    "Source": "/srv/fixture/docker-data/volumes/queue_cache/_data",
+    "Destination": "/data",
+    "Driver": "local",
+    "RW": true
+   }
+  ]
+ }
+]

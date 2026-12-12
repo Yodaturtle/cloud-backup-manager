@@ -1,0 +1,38 @@
+#!/bin/sh
+# Fake Docker CLI for tests. State lives in $FAKE_DOCKER_DIR (default
+# /tmp/fake-docker, because sudo resets the environment):
+#   containers.tab  id<TAB>name<TAB>project<TAB>state
+#   inspect.json, volumes.txt, volumes.json, compose-config.json
+# Every call is appended to calls.log.
+D=${FAKE_DOCKER_DIR:-/tmp/fake-docker}
+echo "$*" >> "$D/calls.log"
+last=""
+for a in "$@"; do last=$a; done
+case "$1" in
+version) echo "27.1.0" ;;
+ps)
+  if [ "$2" = "-a" ]; then cut -f1 "$D/containers.tab"; exit 0; fi
+  case "$last" in
+    name=*) n=$(echo "$last" | sed 's/^name=^\///; s/\$$//')
+            awk -F'\t' -v n="$n" '$2 == n && $4 == "running" { print $1 }' "$D/containers.tab" ;;
+    label=com.docker.compose.project=*) p=${last#label=com.docker.compose.project=}
+            awk -F'\t' -v p="$p" '$3 == p && $4 == "running" { print $1 }' "$D/containers.tab" ;;
+  esac ;;
+inspect) cat "$D/inspect.json" ;;
+volume)
+  case "$2" in
+    ls) cat "$D/volumes.txt" ;;
+    inspect) cat "$D/volumes.json" ;;
+    create) mkdir -p "/srv/fixture/docker-data/volumes/$3/_data"; echo "$3" ;;
+  esac ;;
+compose)
+  # Per-project config if present (compose -p <project> ...).
+  if [ "$2" = "-p" ] && [ -f "$D/compose-config-$3.json" ]; then cat "$D/compose-config-$3.json"; else cat "$D/compose-config.json"; fi ;;
+exec) echo "-- fake dump from $2" ;;
+stop|start)
+  st=exited; [ "$1" = start ] && st=running
+  if [ -f "$D/fail-$1" ]; then echo "simulated failure" >&2; exit 1; fi
+  awk -F'\t' -v OFS='\t' -v id="$last" -v st="$st" '$1 == id { $4 = st } { print }' "$D/containers.tab" > "$D/c.tmp" && mv "$D/c.tmp" "$D/containers.tab"
+  echo "$last" ;;
+*) echo "unsupported: $*" >&2; exit 1 ;;
+esac
