@@ -526,8 +526,12 @@ func (x *execution) do(ctx context.Context) error {
 		pkgSize = info.Size()
 	}
 	x.track.setPhase(StatusIngesting, pkgSize, false, 0)
-	x.track.setItems(0, status.PayloadObjects)
-	res, err := e.repo.IngestWithProgress(ctx, j.ID, rpID, r.ID, &countingReader{r: f, onAdd: x.track.setDone}, identity, x.track.setItemsDone)
+	prog := &repo.IngestProgress{
+		Objects: status.PayloadObjects,
+		Step:    func(step string) { x.track.setStep(step, step == repo.IngestStepObjects) },
+		Items:   x.track.setItems,
+	}
+	res, err := e.repo.IngestWithProgress(ctx, j.ID, rpID, r.ID, &countingReader{r: f, onAdd: x.track.setDone}, identity, prog)
 	f.Close()
 	if err != nil {
 		return err

@@ -21,6 +21,7 @@ import (
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/clientcredentials"
 
 	"cloudbackupmanager/internal/cryptobox"
 	"cloudbackupmanager/internal/dbtime"
@@ -33,8 +34,40 @@ const (
 	SessionTokenContext = "oidc-session-token"
 )
 
-// CallbackPath is the redirect URI path registered at the provider.
-const CallbackPath = "/api/v1/auth/oidc/callback"
+// Endpoint paths relative to the public address.
+const (
+	LoginPath        = "/auth/oidc/login"
+	CallbackPath     = "/auth/oidc/callback"
+	BackchannelPath  = "/auth/oidc/backchannel-logout"
+	FrontchannelPath = "/auth/oidc/frontchannel-logout"
+	LoggedOutPath    = "/logged-out"
+	LocalLoginPath   = "/login?local=1"
+	// Addresses of versions before 0.23, kept until the operator switched.
+	LegacyCallbackPath    = "/api/v1/auth/oidc/callback"
+	LegacyBackchannelPath = "/api/v1/auth/oidc/backchannel-logout"
+	LegacyLoggedOutPath   = "/login?logged_out=1"
+)
+
+// Paths are the absolute addresses for the provider (empty without a
+// public address).
+type Paths struct {
+	Base, Callback, Backchannel, Frontchannel, LoggedOut, LocalLogin string
+}
+
+// PathsFor returns the addresses for the public address; legacy selects the
+// addresses of versions before 0.23.
+func PathsFor(externalURL string, legacy bool) Paths {
+	ext := strings.TrimRight(externalURL, "/")
+	if ext == "" {
+		return Paths{}
+	}
+	p := Paths{Base: ext, Callback: ext + CallbackPath, Backchannel: ext + BackchannelPath, Frontchannel: ext + FrontchannelPath,
+		LoggedOut: ext + LoggedOutPath, LocalLogin: ext + LocalLoginPath}
+	if legacy {
+		p.Callback, p.Backchannel, p.LoggedOut = ext+LegacyCallbackPath, ext+LegacyBackchannelPath, ext+LegacyLoggedOutPath
+	}
+	return p
+}
 
 // Errors with a stable code for the login page.
 var (
@@ -46,19 +79,26 @@ var (
 	ErrStaleAuth      = errors.New("SSO_STALE")
 	ErrRevoked        = errors.New("SSO_REVOKED")
 	ErrTooManyPending = errors.New("SSO_BUSY")
+	ErrGroupOverage   = errors.New("SSO_GROUP_OVERAGE")
+	ErrTenant         = errors.New("SSO_TENANT")
 )
 
 // Claims are the facts about a person that the application uses.
 type Claims struct {
-	Subject    string
-	Username   string
-	Name       string
-	Email      string
-	SessionID  string
-	AuthTime   time.Time
-	Groups     []string
-	Roles      []string // client roles and a top-level "roles" claim
-	RealmRoles []string
+	Subject string
+	// Email and whether it counts as verified (Keycloak/generic:
+	// email_verified; Entra: account of the configured tenant).
+	EmailVerified bool
+	Username      string
+	Name          string
+	Email         string
+	SessionID     string
+	AuthTime      time.Time
+	Groups        []string
+	Roles         []string // client roles, app roles or a "roles" claim
+	RealmRoles    []string
+	// Raw are the received claims without tokens (for "Test sign-in").
+	Raw map[string]any `json:"-"`
 }
 
 // Tokens are kept (encrypted) with the session.
@@ -77,6 +117,7 @@ type Result struct {
 }
 
 type loginState struct {
+	cfgHash   string
 	nonce     string
 	verifier  string
 	purpose   string
@@ -87,6 +128,7 @@ type loginState struct {
 
 type provider struct {
 	key        string
+	cfg        settings.SSO
 	p          *oidc.Provider
 	oauth      oauth2.Config
 	idv        *oidc.IDTokenVerifier
@@ -103,6 +145,9 @@ type Service struct {
 	log      *slog.Logger
 	// HTTP is used for all requests to the identity provider.
 	HTTP *http.Client
+	// EnvSecret is the client secret from the environment; it takes
+	// precedence over the stored one.
+	EnvSecret string
 
 	mu      sync.Mutex
 	prov    *provider
@@ -111,12 +156,13 @@ type Service struct {
 	dir     *Directory
 	dirKey  string
 	dirTime time.Time
+	tests   map[string]*TestResult
 }
 
 // New creates the service.
 func New(st *settings.Service, box *cryptobox.Box, db *sql.DB, log *slog.Logger) *Service {
 	return &Service{settings: st, box: box, db: db, log: log, HTTP: &http.Client{Timeout: 15 * time.Second},
-		states: map[string]*loginState{}, jtis: map[string]time.Time{}}
+		states: map[string]*loginState{}, jtis: map[string]time.Time{}, tests: map[string]*TestResult{}}
 }
 
 // EncryptSecret returns the stored form of the client secret.
@@ -150,20 +196,18 @@ func (s *Service) OpenToken(enc string) string {
 	return t
 }
 
-// RedirectURI is the callback URL for the configured external URL.
-func RedirectURI(externalURL string) string {
-	if externalURL == "" {
-		return ""
-	}
-	return strings.TrimRight(externalURL, "/") + CallbackPath
+// RedirectURI is the callback URL for the public address.
+func RedirectURI(externalURL string, legacy bool) string {
+	return PathsFor(externalURL, legacy).Callback
 }
 
 func (s *Service) ctx(ctx context.Context) context.Context {
 	return oidc.ClientContext(ctx, s.HTTP)
 }
 
-// provider returns the cached provider for the current settings. Discovery
-// results are kept for an hour; failures are not cached.
+// provider returns the cached provider for the current settings; the
+// binding must be active. Discovery results are kept for an hour;
+// failures are not cached.
 func (s *Service) provider(ctx context.Context) (*provider, error) {
 	all := s.settings.Get()
 	if !all.SSO.Enabled {
@@ -172,21 +216,35 @@ func (s *Service) provider(ctx context.Context) (*provider, error) {
 	return s.providerFor(ctx, all.SSO, all.General.ExternalURL, true)
 }
 
+// savedProvider uses the saved settings whether active or not (connection
+// check and test sign-in).
+func (s *Service) savedProvider(ctx context.Context) (*provider, error) {
+	all := s.settings.Get()
+	return s.providerFor(ctx, all.SSO, all.General.ExternalURL, true)
+}
+
 func (s *Service) providerFor(ctx context.Context, cfg settings.SSO, externalURL string, cache bool) (*provider, error) {
-	redirect := RedirectURI(externalURL)
+	redirect := RedirectURI(externalURL, cfg.LegacyPaths)
 	if redirect == "" {
 		return nil, ErrNoExternalURL
 	}
-	key := cfg.Issuer + "\x00" + cfg.ClientID + "\x00" + cfg.ClientSecretEnc + "\x00" + redirect
+	if cfg.Issuer == "" || cfg.ClientID == "" {
+		return nil, fmt.Errorf("%w: issuer and client ID are required", ErrProvider)
+	}
+	key := cfg.ConnectionHash() + "\x00" + redirect + "\x00" + s.EnvSecret + "\x00" + fmt.Sprint(cfg.ClockSkewSeconds) + "\x00" +
+		cfg.ClaimGroups + cfg.ClaimUsername + cfg.ClaimName + cfg.ClaimEmail
 	s.mu.Lock()
 	if p := s.prov; cache && p != nil && p.key == key && time.Since(p.created) < time.Hour {
 		s.mu.Unlock()
 		return p, nil
 	}
 	s.mu.Unlock()
-	secret, err := s.open(cfg.ClientSecretEnc, SecretContext)
-	if err != nil {
-		return nil, fmt.Errorf("%w: client secret cannot be decrypted", ErrProvider)
+	secret := s.EnvSecret
+	if secret == "" {
+		var err error
+		if secret, err = s.open(cfg.ClientSecretEnc, SecretContext); err != nil {
+			return nil, fmt.Errorf("%w: client secret cannot be decrypted", ErrProvider)
+		}
 	}
 	dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -198,13 +256,18 @@ func (s *Service) providerFor(ctx context.Context, cfg settings.SSO, externalURL
 		EndSession string `json:"end_session_endpoint"`
 	}
 	op.Claims(&meta)
-	p := &provider{key: key, p: op, created: time.Now(), endSession: meta.EndSession,
-		oauth: oauth2.Config{ClientID: cfg.ClientID, ClientSecret: secret, Endpoint: op.Endpoint(), RedirectURL: redirect,
-			Scopes: []string{oidc.ScopeOpenID, "profile", "email"}},
-		idv: op.Verifier(&oidc.Config{ClientID: cfg.ClientID}),
+	skew := time.Duration(cfg.ClockSkewSeconds) * time.Second
+	now := func() time.Time { return time.Now().Add(-skew) }
+	scopes := strings.Fields(cfg.Scopes)
+	if len(scopes) == 0 {
+		scopes = strings.Fields(settings.DefaultSSOScopes)
+	}
+	p := &provider{key: key, cfg: cfg, p: op, created: time.Now(), endSession: meta.EndSession,
+		oauth: oauth2.Config{ClientID: cfg.ClientID, ClientSecret: secret, Endpoint: op.Endpoint(), RedirectURL: redirect, Scopes: scopes},
+		idv:   op.Verifier(&oidc.Config{ClientID: cfg.ClientID, Now: now}),
 		// Access tokens of Keycloak are JWTs signed with the same keys but
-		// with another audience; they carry the client roles.
-		atv: op.Verifier(&oidc.Config{SkipClientIDCheck: true}),
+		// with another audience; they carry the client roles (azp checked).
+		atv: op.Verifier(&oidc.Config{SkipClientIDCheck: true, Now: now}),
 	}
 	if cache {
 		s.mu.Lock()
@@ -214,17 +277,77 @@ func (s *Service) providerFor(ctx context.Context, cfg settings.SSO, externalURL
 	return p, nil
 }
 
-// CheckWith performs discovery with the given (unsaved) settings.
-func (s *Service) CheckWith(ctx context.Context, cfg settings.SSO) (map[string]string, error) {
-	if cfg.Issuer == "" || cfg.ClientID == "" {
-		return nil, fmt.Errorf("%w: issuer and client ID are required", ErrProvider)
-	}
-	p, err := s.providerFor(ctx, cfg, s.settings.Get().General.ExternalURL, false)
+// CheckItem is one result of "Check connection".
+type CheckItem struct {
+	Key    string `json:"key"` // discovery, client_auth, directory
+	OK     bool   `json:"ok"`
+	Detail string `json:"detail,omitempty"`
+	Count  int    `json:"count,omitempty"`
+}
+
+// CheckResult of "Check connection" for the saved settings.
+type CheckResult struct {
+	OK bool `json:"ok"`
+	// ClientAuth: the client signed in with client credentials. Without it
+	// a test sign-in is required before activation.
+	ClientAuth bool        `json:"client_auth"`
+	Items      []CheckItem `json:"items"`
+	Hash       string      `json:"-"`
+}
+
+// Check runs discovery, a client-credentials sign-in and (in directory
+// mode) the directory read for the saved settings.
+func (s *Service) Check(ctx context.Context) *CheckResult {
+	all := s.settings.Get()
+	cfg := all.SSO
+	res := &CheckResult{Hash: cfg.ConnectionHash(), Items: []CheckItem{}}
+	p, err := s.providerFor(ctx, cfg, all.General.ExternalURL, false)
 	if err != nil {
-		return nil, err
+		res.Items = append(res.Items, CheckItem{Key: "discovery", Detail: errorText(err)})
+		return res
 	}
-	return map[string]string{"authorization_endpoint": p.oauth.Endpoint.AuthURL, "token_endpoint": p.oauth.Endpoint.TokenURL,
-		"end_session_endpoint": p.endSession, "userinfo_endpoint": p.p.UserInfoEndpoint()}, nil
+	res.Items = append(res.Items, CheckItem{Key: "discovery", OK: true})
+	cc := clientcredentials.Config{ClientID: p.oauth.ClientID, ClientSecret: p.oauth.ClientSecret, TokenURL: p.oauth.Endpoint.TokenURL}
+	if cfg.Provider == settings.ProviderEntra {
+		cc.Scopes = []string{"https://graph.microsoft.com/.default"}
+	}
+	cctx, cancel := context.WithTimeout(s.ctx(ctx), 15*time.Second)
+	defer cancel()
+	if _, err := cc.Token(cctx); err != nil {
+		res.Items = append(res.Items, CheckItem{Key: "client_auth", Detail: errorText(err)})
+	} else {
+		res.ClientAuth = true
+		res.Items = append(res.Items, CheckItem{Key: "client_auth", OK: true})
+	}
+	if cfg.Directory && cfg.Provider == settings.ProviderKeycloak {
+		d, err := s.readDirectory(ctx, p, cfg.Issuer, true)
+		switch {
+		case err != nil:
+			res.Items = append(res.Items, CheckItem{Key: "directory", Detail: errorText(err)})
+		default:
+			item := CheckItem{Key: "directory", OK: true, Count: len(d.Entries)}
+			if len(d.Warnings) > 0 {
+				item.Detail = strings.Join(d.Warnings, "; ")
+				item.OK = len(d.Entries) > 0
+			}
+			res.Items = append(res.Items, item)
+		}
+	}
+	res.OK = true
+	for _, it := range res.Items {
+		if it.Key == "discovery" && !it.OK {
+			res.OK = false
+		}
+	}
+	return res
+}
+
+func errorText(err error) string {
+	t := err.Error()
+	if len(t) > 300 {
+		t = t[:300]
+	}
+	return t
 }
 
 func random(n int) string {
@@ -235,15 +358,22 @@ func random(n int) string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-// Begin starts a login (purpose "login") or a re-authentication of an
-// existing session (purpose "stepup") and returns the authorization URL and
-// the state, which the caller binds to the browser with a cookie.
+// Begin starts a login (purpose "login"), a re-authentication of an
+// existing session ("stepup") or a test sign-in by an administrator
+// ("test", also while the binding is inactive) and returns the
+// authorization URL and the state, which the caller binds to the browser.
 func (s *Service) Begin(ctx context.Context, purpose, ret, sessionID string) (string, string, error) {
-	p, err := s.provider(ctx)
+	var p *provider
+	var err error
+	if purpose == "test" {
+		p, err = s.savedProvider(ctx)
+	} else {
+		p, err = s.provider(ctx)
+	}
 	if err != nil {
 		return "", "", err
 	}
-	st := &loginState{nonce: random(24), verifier: oauth2.GenerateVerifier(), purpose: purpose, ret: ret,
+	st := &loginState{cfgHash: p.cfg.ConnectionHash(), nonce: random(24), verifier: oauth2.GenerateVerifier(), purpose: purpose, ret: ret,
 		sessionID: sessionID, created: time.Now()}
 	state := random(32)
 	s.mu.Lock()
@@ -259,11 +389,21 @@ func (s *Service) Begin(ctx context.Context, purpose, ret, sessionID string) (st
 	s.states[state] = st
 	s.mu.Unlock()
 	opts := []oauth2.AuthCodeOption{oidc.Nonce(st.nonce), oauth2.S256ChallengeOption(st.verifier)}
-	if purpose == "stepup" {
+	if purpose == "stepup" || purpose == "test" {
 		// Force a fresh authentication at the provider.
 		opts = append(opts, oauth2.SetAuthURLParam("prompt", "login"), oauth2.SetAuthURLParam("max_age", "0"))
 	}
 	return p.oauth.AuthCodeURL(state, opts...), state, nil
+}
+
+// Purpose returns the purpose of a pending state without consuming it.
+func (s *Service) Purpose(state string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st := s.states[state]; st != nil {
+		return st.purpose
+	}
+	return ""
 }
 
 // Finish completes the flow: state, code exchange, ID token, nonce.
@@ -275,30 +415,44 @@ func (s *Service) Finish(ctx context.Context, state, code string) (*Result, erro
 	if st == nil || time.Since(st.created) > 10*time.Minute {
 		return nil, ErrState
 	}
-	p, err := s.provider(ctx)
+	res := &Result{Purpose: st.purpose, Return: st.ret, SessionID: st.sessionID}
+	if code == "" {
+		return res, ErrState
+	}
+	var p *provider
+	var err error
+	if st.purpose == "test" {
+		p, err = s.savedProvider(ctx)
+	} else {
+		p, err = s.provider(ctx)
+	}
 	if err != nil {
-		return nil, err
+		return res, err
+	}
+	if p.cfg.ConnectionHash() != st.cfgHash {
+		return res, fmt.Errorf("%w: settings changed during the sign-in", ErrState)
 	}
 	ectx, cancel := context.WithTimeout(s.ctx(ctx), 20*time.Second)
 	defer cancel()
 	tok, err := p.oauth.Exchange(ectx, code, oauth2.VerifierOption(st.verifier))
 	if err != nil {
-		return nil, fmt.Errorf("%w: code exchange: %v", ErrToken, err)
+		return res, fmt.Errorf("%w: code exchange: %v", ErrToken, err)
 	}
 	c, idToken, err := s.claims(ectx, p, tok, st.nonce)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
-	if st.purpose == "stepup" && (c.AuthTime.IsZero() || c.AuthTime.Before(st.created.Add(-time.Minute))) {
-		return nil, ErrStaleAuth
+	if (st.purpose == "stepup" || st.purpose == "test") && (c.AuthTime.IsZero() || c.AuthTime.Before(st.created.Add(-time.Minute))) {
+		return res, ErrStaleAuth
 	}
-	return &Result{Claims: c, Tokens: Tokens{Refresh: tok.RefreshToken, IDToken: idToken}, Purpose: st.purpose, Return: st.ret,
-		SessionID: st.sessionID}, nil
+	res.Claims, res.Tokens = c, Tokens{Refresh: tok.RefreshToken, IDToken: idToken}
+	return res, nil
 }
 
 // claims verifies the ID token and merges its claims with those of the
-// access token (when it is a verifiable JWT) and of the userinfo endpoint,
-// so roles and groups are found wherever the provider puts them.
+// access token (when it is a verifiable JWT for this client) and of the
+// userinfo endpoint, so roles and groups are found wherever the provider
+// puts them. The subject is the permanent link key of the profile.
 func (s *Service) claims(ctx context.Context, p *provider, tok *oauth2.Token, nonce string) (Claims, string, error) {
 	raw, _ := tok.Extra("id_token").(string)
 	if raw == "" {
@@ -311,26 +465,38 @@ func (s *Service) claims(ctx context.Context, p *provider, tok *oauth2.Token, no
 	if nonce != "" && idt.Nonce != nonce {
 		return Claims{}, "", fmt.Errorf("%w: nonce mismatch", ErrToken)
 	}
-	var sources []map[string]any
 	var m map[string]any
 	idt.Claims(&m)
-	sources = append(sources, m)
-	if at, err := p.atv.Verify(ctx, tok.AccessToken); err == nil && at.Subject == idt.Subject {
-		var am map[string]any
-		at.Claims(&am)
-		if azp, _ := am["azp"].(string); azp == "" || azp == p.oauth.ClientID {
-			sources = append(sources, am)
+	if azp, ok := m["azp"].(string); ok && azp != "" && azp != p.oauth.ClientID {
+		return Claims{}, "", fmt.Errorf("%w: azp is not this client", ErrToken)
+	}
+	if iat, ok := m["iat"].(float64); ok && time.Unix(int64(iat), 0).After(time.Now().Add(time.Duration(p.cfg.ClockSkewSeconds)*time.Second+5*time.Second)) {
+		return Claims{}, "", fmt.Errorf("%w: issued in the future", ErrToken)
+	}
+	sources := []map[string]any{m}
+	if p.cfg.Provider != settings.ProviderEntra {
+		if at, err := p.atv.Verify(ctx, tok.AccessToken); err == nil && at.Subject == idt.Subject {
+			var am map[string]any
+			at.Claims(&am)
+			if azp, _ := am["azp"].(string); azp == p.oauth.ClientID {
+				sources = append(sources, am)
+			}
+		}
+		if p.p.UserInfoEndpoint() != "" {
+			if ui, err := p.p.UserInfo(ctx, oauth2.StaticTokenSource(tok)); err == nil && ui.Subject == idt.Subject {
+				var um map[string]any
+				ui.Claims(&um)
+				sources = append(sources, um)
+			}
 		}
 	}
-	if p.p.UserInfoEndpoint() != "" {
-		if ui, err := p.p.UserInfo(ctx, oauth2.StaticTokenSource(tok)); err == nil && ui.Subject == idt.Subject {
-			var um map[string]any
-			ui.Claims(&um)
-			sources = append(sources, um)
-		}
+	c, err := extract(sources, p.cfg)
+	if err != nil {
+		return Claims{}, "", err
 	}
-	c := extract(sources, p.oauth.ClientID)
-	c.Subject = idt.Subject
+	if p.cfg.Provider != settings.ProviderEntra {
+		c.Subject = idt.Subject
+	}
 	if c.Subject == "" {
 		return Claims{}, "", fmt.Errorf("%w: no subject", ErrToken)
 	}
@@ -363,37 +529,112 @@ func strs(v any) []string {
 	return out
 }
 
-func extract(ms []map[string]any, clientID string) Claims {
-	c := Claims{Username: str(ms, "preferred_username"), Name: str(ms, "name"), Email: str(ms, "email"), SessionID: str(ms, "sid")}
+// path returns the value at a dot path ("realm_access.roles").
+func path(m map[string]any, p string) any {
+	var cur any = m
+	for _, part := range strings.Split(p, ".") {
+		mm, ok := cur.(map[string]any)
+		if !ok {
+			return nil
+		}
+		cur = mm[part]
+	}
+	return cur
+}
+
+func strPath(ms []map[string]any, p string) string {
+	for _, m := range ms {
+		if v, ok := path(m, p).(string); ok && v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func extract(ms []map[string]any, cfg settings.SSO) (Claims, error) {
+	c := Claims{Username: strPath(ms, cfg.ClaimUsername), Name: strPath(ms, cfg.ClaimName), Email: strPath(ms, cfg.ClaimEmail),
+		SessionID: str(ms, "sid"), Raw: map[string]any{}}
+	for k, v := range ms[0] {
+		c.Raw[k] = v
+	}
 	if c.Name == "" {
 		c.Name = strings.TrimSpace(str(ms, "given_name") + " " + str(ms, "family_name"))
 	}
 	if t, ok := ms[0]["auth_time"].(float64); ok {
 		c.AuthTime = time.Unix(int64(t), 0)
+	} else if cfg.Provider == settings.ProviderEntra {
+		// Entra sends no auth_time; the token's issue time is the sign-in.
+		if t, ok := ms[0]["iat"].(float64); ok {
+			c.AuthTime = time.Unix(int64(t), 0)
+		}
 	}
 	groups, roles, realm := map[string]bool{}, map[string]bool{}, map[string]bool{}
-	for _, m := range ms {
+	switch cfg.Provider {
+	case settings.ProviderEntra:
+		m := ms[0]
+		tid, _ := m["tid"].(string)
+		oid, _ := m["oid"].(string)
+		if tid == "" || oid == "" {
+			return c, fmt.Errorf("%w: tid or oid missing", ErrToken)
+		}
+		if !strings.EqualFold(tid, cfg.EntraTenant) {
+			return c, fmt.Errorf("%w: account of another tenant", ErrTenant)
+		}
+		c.Subject = strings.ToLower(tid) + ":" + strings.ToLower(oid)
+		if names, ok := m["_claim_names"].(map[string]any); ok {
+			if _, over := names["groups"]; over {
+				return c, ErrGroupOverage
+			}
+		}
 		for _, g := range strs(m["groups"]) {
-			groups[g] = true
+			groups[strings.ToLower(g)] = true
 		}
 		for _, r := range strs(m["roles"]) {
 			roles[r] = true
 		}
-		if ra, ok := m["realm_access"].(map[string]any); ok {
-			for _, r := range strs(ra["roles"]) {
-				realm[r] = true
+		if c.Email == "" && strings.Contains(c.Username, "@") {
+			c.Email = c.Username
+		}
+		c.EmailVerified = c.Email != ""
+	case settings.ProviderGeneric:
+		for _, m := range ms {
+			for _, v := range strs(path(m, cfg.ClaimGroups)) {
+				groups[v], roles[v] = true, true
 			}
 		}
-		if res, ok := m["resource_access"].(map[string]any); ok {
-			if cl, ok := res[clientID].(map[string]any); ok {
-				for _, r := range strs(cl["roles"]) {
-					roles[r] = true
+		c.EmailVerified = emailVerified(ms)
+	default:
+		for _, m := range ms {
+			for _, g := range strs(path(m, cfg.ClaimGroups)) {
+				groups[g] = true
+			}
+			for _, r := range strs(m["roles"]) {
+				roles[r] = true
+			}
+			for _, r := range strs(path(m, "realm_access.roles")) {
+				realm[r] = true
+			}
+			if res, ok := m["resource_access"].(map[string]any); ok {
+				if cl, ok := res[cfg.ClientID].(map[string]any); ok {
+					for _, r := range strs(cl["roles"]) {
+						roles[r] = true
+					}
 				}
 			}
 		}
+		c.EmailVerified = emailVerified(ms)
 	}
 	c.Groups, c.Roles, c.RealmRoles = keys(groups), keys(roles), keys(realm)
-	return c
+	return c, nil
+}
+
+func emailVerified(ms []map[string]any) bool {
+	for _, m := range ms {
+		if v, ok := m["email_verified"].(bool); ok {
+			return v
+		}
+	}
+	return false
 }
 
 func keys(m map[string]bool) []string {
@@ -411,6 +652,9 @@ var roleLevel = map[string]int{"viewer": 1, "operator": 2, "administrator": 3}
 // exactly (or below with subgroups), plain names with the last segment.
 func MatchGroup(r settings.SSORule, claim string) bool {
 	v := r.Value
+	if !strings.Contains(v, "/") && !strings.Contains(claim, "/") {
+		return strings.EqualFold(claim, v)
+	}
 	if !strings.HasPrefix(claim, "/") {
 		if strings.HasPrefix(v, "/") {
 			return claim == v[strings.LastIndexByte(v, '/')+1:]
@@ -437,7 +681,7 @@ func Evaluate(rules []settings.SSORule, c Claims) string {
 					break
 				}
 			}
-		case "role":
+		case "role", "app_role":
 			ok = contains(c.Roles, r.Value)
 		case "realm_role":
 			ok = contains(c.RealmRoles, r.Value)
@@ -456,6 +700,67 @@ func contains(l []string, v string) bool {
 		}
 	}
 	return false
+}
+
+// ResetProvider drops the cached provider (paths or secret changed).
+func (s *Service) ResetProvider() {
+	s.mu.Lock()
+	s.prov = nil
+	s.mu.Unlock()
+}
+
+// ResetDirectory drops the cached directory.
+func (s *Service) ResetDirectory() {
+	s.mu.Lock()
+	s.dir = nil
+	s.mu.Unlock()
+}
+
+// TestResult is the outcome of a test sign-in (no tokens, no session).
+type TestResult struct {
+	At      time.Time      `json:"at"`
+	OK      bool           `json:"ok"`
+	Error   string         `json:"error,omitempty"`
+	Claims  map[string]any `json:"claims,omitempty"`
+	Subject string         `json:"subject,omitempty"`
+	// Filled in by the caller: evaluation and the account that would be used.
+	Groups     []string           `json:"groups"`
+	Roles      []string           `json:"roles"`
+	RealmRoles []string           `json:"realm_roles"`
+	Matched    []settings.SSORule `json:"matched"`
+	Role       string             `json:"role"`
+	Account    map[string]any     `json:"account,omitempty"`
+}
+
+// StoreTest keeps the result of a test sign-in for the administrator's
+// session (10 minutes).
+func (s *Service) StoreTest(sessionID string, r *TestResult) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, v := range s.tests {
+		if time.Since(v.At) > 10*time.Minute {
+			delete(s.tests, k)
+		}
+	}
+	s.tests[sessionID] = r
+}
+
+// TakeTest returns the stored test result of a session.
+func (s *Service) TakeTest(sessionID string) *TestResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.tests[sessionID]
+	if r != nil && time.Since(r.At) > 10*time.Minute {
+		return nil
+	}
+	return r
+}
+
+// FrontChannelIssuer reports whether iss is the issuer of the active
+// binding (front-channel logout requests carry iss and sid).
+func (s *Service) FrontChannelIssuer(iss string) bool {
+	cfg := s.settings.Get().SSO
+	return cfg.Enabled && iss != "" && iss == cfg.Issuer
 }
 
 // Refresh checks a session at the provider. ErrRevoked means the session

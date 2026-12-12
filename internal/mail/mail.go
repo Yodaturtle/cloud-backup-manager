@@ -76,18 +76,22 @@ type Env struct {
 // EnvFromOS reads APP_MAIL_SMTP_PASSWORD, APP_MAIL_APP_SECRET and
 // APP_MAIL_ACCOUNT_SECRET, each also as …_FILE.
 func EnvFromOS() Env {
-	read := func(name string) string {
-		if v := os.Getenv(name); v != "" {
-			return v
-		}
-		if f := os.Getenv(name + "_FILE"); f != "" {
-			if b, err := os.ReadFile(f); err == nil {
-				return strings.TrimSpace(string(b))
-			}
-		}
-		return ""
-	}
+	read := ReadEnv
 	return Env{SMTPPassword: read("APP_MAIL_SMTP_PASSWORD"), AppSecret: read("APP_MAIL_APP_SECRET"), AccountSecret: read("APP_MAIL_ACCOUNT_SECRET")}
+}
+
+// ReadEnv returns the value of an environment variable or of the file
+// named by <name>_FILE.
+func ReadEnv(name string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	if f := os.Getenv(name + "_FILE"); f != "" {
+		if b, err := os.ReadFile(f); err == nil {
+			return strings.TrimSpace(string(b))
+		}
+	}
+	return ""
 }
 
 // Service is the mail module.

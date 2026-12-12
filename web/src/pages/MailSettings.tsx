@@ -13,7 +13,7 @@ import { ActionBar } from "../components/Overflow";
 type Form = MailSettings & Record<string, unknown>;
 
 /** Copies a value to the clipboard. */
-function CopyButton({ value }: { value: string }) {
+export function CopyButton({ value }: { value: string }) {
   const { t } = useI18n();
   const [done, setDone] = useState(false);
   return (
@@ -23,7 +23,7 @@ function CopyButton({ value }: { value: string }) {
   );
 }
 
-function CopyRow({ value, block }: { value: string; block?: boolean }) {
+export function CopyRow({ value, block }: { value: string; block?: boolean }) {
   return (
     <div className="copy-row">
       {block ? <pre className="code-block small">{value}</pre> : <code className="copy-value">{value}</code>}
@@ -36,7 +36,7 @@ function CopyRow({ value, block }: { value: string; block?: boolean }) {
  * Secret field: a stored secret is never shown; "Replace" opens the input.
  * Optional expiry date behind a checkbox.
  */
-function SecretField({ label, has, env, value, onChange, expires, onExpires, error }: {
+export function SecretField({ label, has, env, value, onChange, expires, onExpires, error }: {
   label: string; has: boolean; env: boolean; value: string | undefined; onChange: (v: string | undefined) => void;
   expires: string; onExpires: (v: string) => void; error?: string;
 }) {

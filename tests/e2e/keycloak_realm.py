@@ -6,6 +6,7 @@ The admin account of the master realm is read from KC_ADMIN / KC_ADMIN_PASSWORD
 
 Realm content:
 - client "cbm" (confidential, service account with view-users/view-clients),
+  redirect addresses of the current and of earlier versions,
   client roles "backup-admin" and "backup-operator", back-channel logout to
   the application, full scope off, groups claim with full paths
 - groups /Company/IT, /Company/IT/Support, /Company/Sales
@@ -57,9 +58,9 @@ def main():
         "clientId": "cbm", "protocol": "openid-connect", "publicClient": False,
         "secret": "cbm-secret", "standardFlowEnabled": True, "directAccessGrantsEnabled": False,
         "serviceAccountsEnabled": True, "fullScopeAllowed": False,
-        "redirectUris": [APP + "/api/v1/auth/oidc/callback"], "webOrigins": [APP],
-        "attributes": {"post.logout.redirect.uris": APP + "/login?logged_out=1",
-                       "backchannel.logout.url": APP + "/api/v1/auth/oidc/backchannel-logout",
+        "redirectUris": [APP + "/auth/oidc/callback", APP + "/api/v1/auth/oidc/callback"], "webOrigins": [APP],
+        "attributes": {"post.logout.redirect.uris": APP + "/logged-out##" + APP + "/login?logged_out=1",
+                       "backchannel.logout.url": APP + "/auth/oidc/backchannel-logout",
                        "backchannel.logout.session.required": "true", "pkce.code.challenge.method": "S256"},
         "protocolMappers": [{"name": "groups", "protocol": "openid-connect", "protocolMapper": "oidc-group-membership-mapper",
                              "config": {"full.path": "true", "claim.name": "groups", "id.token.claim": "true",

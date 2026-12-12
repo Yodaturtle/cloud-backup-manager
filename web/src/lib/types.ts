@@ -19,6 +19,8 @@ export interface User {
   passkey_count: number;
   /** Signs in through the identity provider; name and role come from there. */
   sso: boolean;
+  email: string;
+  emergency: boolean;
 }
 
 export interface SessionView {
@@ -36,14 +38,17 @@ export interface SessionView {
   mail_alerts?: string[];
 }
 
-export type SsoRuleType = "group" | "role" | "realm_role";
+export type SsoRuleType = "group" | "role" | "realm_role" | "app_role";
+export type SsoProvider = "keycloak" | "entra" | "generic";
 
 export interface SsoRule {
   type: SsoRuleType;
   value: string;
   id?: string;
+  label?: string;
   subgroups?: boolean;
   role: Role;
+  orphaned?: boolean;
 }
 
 export interface SsoEntry {
@@ -53,23 +58,82 @@ export interface SsoEntry {
   source: "directory" | "seen" | "manual";
 }
 
+export interface SsoPaths {
+  Base: string;
+  Callback: string;
+  Backchannel: string;
+  Frontchannel: string;
+  LoggedOut: string;
+  LocalLogin: string;
+}
+
 export interface SsoSettings {
   enabled: boolean;
+  status: "not_configured" | "inactive" | "active" | "active_error";
+  provider: SsoProvider;
+  display_name: string;
+  keycloak_server: string;
+  keycloak_realm: string;
+  entra_tenant: string;
   issuer: string;
   client_id: string;
   has_client_secret: boolean;
+  client_secret_env: boolean;
   client_secret?: string;
   clear_client_secret?: boolean;
-  button_label: string;
+  client_secret_expires: string;
   auto_redirect: boolean;
-  link_by_username: boolean;
+  provider_logout: boolean;
+  auto_create: boolean;
+  link_by_email: boolean;
   directory: boolean;
+  directory_sync: boolean;
+  directory_sync_minutes: number;
+  scopes: string;
+  claim_groups: string;
+  claim_username: string;
+  claim_name: string;
+  claim_email: string;
+  clock_skew_seconds: number;
+  max_session_hours: number;
+  legacy_paths: boolean;
+  checked: boolean;
+  checked_at: string;
+  check_error: string;
+  activation_ready: boolean;
+  client_auth: boolean;
+  login_tested: boolean;
   rules: SsoRule[];
   keycloak: boolean;
-  redirect_uri?: string;
-  post_logout_uri?: string;
-  backchannel_logout_uri?: string;
-  web_origin?: string;
+  paths?: SsoPaths;
+  legacy?: SsoPaths;
+}
+
+export interface SsoCheckItem {
+  key: "discovery" | "client_auth" | "directory";
+  ok: boolean;
+  detail?: string;
+  count?: number;
+}
+
+export interface SsoCheck {
+  ok: boolean;
+  client_auth: boolean;
+  items: SsoCheckItem[];
+}
+
+export interface SsoTestResult {
+  at: string;
+  ok: boolean;
+  error?: string;
+  claims?: Record<string, unknown>;
+  subject?: string;
+  groups: string[];
+  roles: string[];
+  realm_roles: string[];
+  matched: SsoRule[];
+  role: string;
+  account?: { action: "linked" | "email" | "create" | "denied" | "ambiguous"; username?: string; display_name?: string };
 }
 
 export interface RepositoryInfo {
@@ -551,6 +615,8 @@ export interface RunProgressInfo {
   phase_started_at: string;
   items_done?: number;
   items_total?: number;
+  /** Step within the phase (ingest: objects, manifest, sync, verify). */
+  step?: string;
   /** Where the scan currently is. */
   location?: { kind: "stack" | "container" | "volume" | "manual" | "command"; name: string; path: string };
 }

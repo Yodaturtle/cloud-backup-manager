@@ -23,6 +23,8 @@ type Progress struct {
 	ItemsTotal int64 `json:"items_total,omitempty"`
 	// Location: where the scan currently is.
 	Location *Location `json:"location,omitempty"`
+	// Step within the phase (ingest: objects, manifest, sync, verify).
+	Step string `json:"step,omitempty"`
 }
 
 // Location names the source being scanned as the user picked it (stack,
@@ -44,13 +46,26 @@ type tracker struct {
 	estimated             bool
 	itemsDone, itemsTotal int64
 	location              *Location
+	step                  string
+	bytesFrozen           bool // the current step has no byte measure
 }
 
 func (t *tracker) setPhase(phase string, total int64, estimated bool, base int64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.phase, t.started, t.total, t.estimated, t.base, t.done = phase, time.Now(), total, estimated, base, base
-	t.itemsDone, t.itemsTotal, t.location = 0, 0, nil
+	t.itemsDone, t.itemsTotal, t.location, t.step, t.bytesFrozen = 0, 0, nil, "", false
+}
+
+// setStep starts a step within the phase. Steps after the first one have no
+// byte measure: only their item count is shown.
+func (t *tracker) setStep(step string, keepBytes bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.step, t.itemsDone, t.itemsTotal, t.bytesFrozen = step, 0, 0, !keepBytes
+	if !keepBytes {
+		t.done, t.total, t.base, t.started = 0, 0, 0, time.Now()
+	}
 }
 
 func (t *tracker) setItems(done, total int64) {
@@ -73,7 +88,9 @@ func (t *tracker) setLocation(l *Location) {
 
 func (t *tracker) setDone(n int64) {
 	t.mu.Lock()
-	t.done = n
+	if !t.bytesFrozen {
+		t.done = n
+	}
 	t.mu.Unlock()
 }
 
@@ -81,7 +98,7 @@ func (t *tracker) snapshot() *Progress {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	p := &Progress{Phase: t.phase, Done: t.done, Total: t.total, Percent: -1, Estimated: t.estimated, ETASeconds: -1, Started: t.started,
-		ItemsDone: t.itemsDone, ItemsTotal: t.itemsTotal, Location: t.location}
+		ItemsDone: t.itemsDone, ItemsTotal: t.itemsTotal, Location: t.location, Step: t.step}
 	if t.total > 0 {
 		p.Percent = float64(t.done) / float64(t.total) * 100
 	}

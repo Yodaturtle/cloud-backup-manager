@@ -120,7 +120,10 @@ func New(d Deps) http.Handler {
 	api.HandleFunc("GET /api/v1/auth/oidc/callback", a.oidcCallback)
 	api.Handle("GET /api/v1/sso/directory", a.authed(admin, a.ssoDirectory))
 	api.Handle("POST /api/v1/sso/directory", a.authed(admin, a.ssoDirectoryForm))
-	api.Handle("POST /api/v1/sso/test", a.authed(admin, a.ssoTest))
+	api.Handle("POST /api/v1/sso/check", a.authed(admin, a.ssoCheck))
+	api.Handle("POST /api/v1/sso/test", a.authed(admin, a.ssoTestStart))
+	api.Handle("GET /api/v1/sso/test", a.authed(admin, a.ssoTestResult))
+	api.Handle("POST /api/v1/sso/switch-paths", a.authed(admin, a.ssoSwitchPaths))
 
 	// Own account.
 	api.Handle("GET /api/v1/account", a.authed(viewer, a.accountGet))
@@ -244,6 +247,10 @@ func New(d Deps) http.Handler {
 	root.Handle("/api/", requireRequestHeader(api))
 	// Called by the identity provider itself, without the request header.
 	root.HandleFunc("POST /api/v1/auth/oidc/backchannel-logout", a.oidcBackchannelLogout)
+	root.HandleFunc("GET "+sso.LoginPath, a.oidcStart)
+	root.HandleFunc("GET "+sso.CallbackPath, a.oidcCallback)
+	root.HandleFunc("POST "+sso.BackchannelPath, a.oidcBackchannelLogout)
+	root.HandleFunc("GET "+sso.FrontchannelPath, a.oidcFrontchannelLogout)
 	root.HandleFunc("GET "+mail.CallbackPath, a.mailCallback)
 	if d.UI != nil {
 		root.Handle("/", d.UI)

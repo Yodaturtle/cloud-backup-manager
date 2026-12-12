@@ -7,8 +7,7 @@ import { errorMessage, fieldErrors } from "../lib/errors";
 import { formatBytes, formatDateTime } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useSession } from "../lib/session";
-import type { Check, NotificationEntry, NotificationSettings, RepositoryInfo, RetentionRun, RetentionSettings, Settings, SsoSettings } from "../lib/types";
-import { SsoRules, SsoTest } from "../components/Sso";
+import type { Check, NotificationEntry, NotificationSettings, RepositoryInfo, RetentionRun, RetentionSettings, Settings } from "../lib/types";
 import { ChecksList } from "../components/ServerParts";
 import { UsersSection } from "./Users";
 import { TabBar } from "../components/Overflow";
@@ -16,6 +15,7 @@ import { useMedia } from "../lib/media";
 import type { MessageKey } from "../locales/de";
 import { PrivacyReportView } from "../components/PrivacyReport";
 import { MailSection } from "./MailSettings";
+import { SsoSection } from "./SsoSettings";
 
 export type Section = "general" | "authentication" | "security" | "storage" | "retention" | "notifications" | "mail" | "sso";
 
@@ -317,40 +317,7 @@ export function SettingsPage() {
             </SectionForm>
             <NotificationHistory />
           </>)} />
-        <Route path="sso" element={settings.sso && (
-          <SectionForm key="sso" section="sso" initial={settings.sso as unknown as Record<string, unknown> & SsoSettings} onSaved={onSaved}
-            intro={<p className="form-intro">{t("sso.intro")}</p>}>
-            {(v, set, f) => (
-              <>
-                <Checkbox label={t("sso.enabled")} checked={v.enabled} onChange={(x) => set("enabled", x)} />
-                {f.enabled && <p className="field-error">{tryT("fieldmsg." + f.enabled) ?? f.enabled}</p>}
-                <Field label={t("sso.issuer")} value={v.issuer} onChange={(e) => set("issuer", e.target.value)} error={f.issuer}
-                  placeholder="https://id.example.org/realms/main" hint={t("sso.issuer_hint")} />
-                <Field label={t("sso.client_id")} value={v.client_id} onChange={(e) => set("client_id", e.target.value)} error={f.client_id} autoComplete="off" />
-                <Field label={t("sso.client_secret")} type="password" value={v.client_secret ?? ""} autoComplete="new-password" error={f.client_secret}
-                  placeholder={v.has_client_secret ? t("mail.secret_stored") : ""} onChange={(e) => set("client_secret", e.target.value)}
-                  hint={v.has_client_secret ? t("common.secret_keep") : undefined} />
-                <Field label={t("sso.button_label")} value={v.button_label} onChange={(e) => set("button_label", e.target.value)} error={f.button_label}
-                  placeholder={t("login.sso_default")} />
-                <Checkbox label={t("sso.auto_redirect")} checked={v.auto_redirect} onChange={(x) => set("auto_redirect", x)} hint={t("sso.auto_redirect_hint")} />
-                <Checkbox label={t("sso.link_by_username")} checked={v.link_by_username} onChange={(x) => set("link_by_username", x)} hint={t("sso.link_by_username_hint")} />
-                <Checkbox label={t("sso.directory")} checked={v.directory} onChange={(x) => set("directory", x)} hint={t("sso.directory_hint")} />
-                <SsoRules form={v} rules={v.rules} onChange={(r) => set("rules", r)} errors={f} />
-                {v.redirect_uri ? (
-                  <div className="sso-urls">
-                    <strong>{t("sso.provider_settings")}</strong>
-                    <Facts items={[
-                      [t("sso.redirect_uri"), <code>{v.redirect_uri}</code>],
-                      [t("sso.post_logout_uri"), <code>{v.post_logout_uri}</code>],
-                      [t("sso.backchannel_uri"), <code>{v.backchannel_logout_uri}</code>],
-                      [t("sso.web_origin"), <code>{v.web_origin}</code>],
-                    ]} />
-                  </div>
-                ) : <Alert kind="warning">{t("sso.external_url_missing")}</Alert>}
-                <SsoTest value={v} />
-              </>
-            )}
-          </SectionForm>)} />
+        <Route path="sso" element={settings.sso && <SsoSection initial={settings.sso} onSaved={onSaved} />} />
         <Route path="system" element={<SystemSection lang={lang} />} />
       </Routes>
       </div>

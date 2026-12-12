@@ -115,38 +115,148 @@ type All struct {
 	System         System         `json:"system"`
 }
 
-// SSO configures sign-in with OpenID Connect. The client secret is stored
-// encrypted with the master key (ClientSecretEnc); the API never returns it.
+// SSO configures sign-in with OpenID Connect through one identity
+// provider. Secrets are stored encrypted (…Enc); the API never returns
+// them. Connection data are checked before the binding can be active.
 type SSO struct {
-	Enabled bool   `json:"enabled"`
-	Issuer  string `json:"issuer"`
+	// Enabled is the switch "binding active".
+	Enabled bool `json:"enabled"`
+	// Provider is the profile: keycloak, entra or generic.
+	Provider string `json:"provider"`
+	// DisplayName is used for "Sign in with …" and locked-field hints.
+	DisplayName string `json:"display_name"`
+	// Connection per profile; Issuer is derived for keycloak and entra.
+	KeycloakServer string `json:"keycloak_server"`
+	KeycloakRealm  string `json:"keycloak_realm"`
+	EntraTenant    string `json:"entra_tenant"`
+	Issuer         string `json:"issuer"`
 	// ClientID of the confidential client at the identity provider.
-	ClientID        string `json:"client_id"`
-	ClientSecretEnc string `json:"client_secret_enc"`
-	// ButtonLabel of the sign-in button; empty uses a default text.
-	ButtonLabel string `json:"button_label"`
-	// AutoRedirect sends the login page straight to the identity provider;
-	// the local sign-in stays available at /login?local=1.
+	ClientID            string `json:"client_id"`
+	ClientSecretEnc     string `json:"client_secret_enc"`
+	ClientSecretExpires string `json:"client_secret_expires"`
+	// AutoRedirect sends every request without a session straight to the
+	// identity provider; the local sign-in stays at /login?local=1.
 	AutoRedirect bool `json:"auto_redirect"`
-	// LinkByUsername links an existing local account with the same username
-	// at the first sign-in; otherwise a new account is created.
-	LinkByUsername bool `json:"link_by_username"`
-	// Directory reads groups and roles of the identity provider (Keycloak
-	// admin API, service account of the client, read only) for the rule
-	// editor and keeps renamed entries assigned by their ID.
+	// ProviderLogout also ends the session at the identity provider.
+	ProviderLogout bool `json:"provider_logout"`
+	// AutoCreate creates accounts at the first sign-in (when a rule applies).
+	AutoCreate bool `json:"auto_create"`
+	// LinkByEmail links an existing local account with the same verified
+	// e-mail address at the first sign-in.
+	LinkByEmail bool `json:"link_by_email"`
+	// Directory reads groups and roles of the identity provider (read only)
+	// for the rule editor and keeps renamed entries assigned by their ID.
 	Directory bool `json:"directory"`
+	// DirectorySync refreshes the directory catalogue periodically.
+	DirectorySync        bool `json:"directory_sync"`
+	DirectorySyncMinutes int  `json:"directory_sync_minutes"`
+	// Advanced: scopes, claim names (dot paths), clock skew, session length.
+	Scopes           string `json:"scopes"`
+	ClaimGroups      string `json:"claim_groups"`
+	ClaimUsername    string `json:"claim_username"`
+	ClaimName        string `json:"claim_name"`
+	ClaimEmail       string `json:"claim_email"`
+	ClockSkewSeconds int    `json:"clock_skew_seconds"`
+	MaxSessionHours  int    `json:"max_session_hours"`
+	// LegacyPaths keeps the redirect and logout addresses of versions before
+	// 0.23 until the operator updated them at the identity provider.
+	LegacyPaths bool `json:"legacy_paths"`
+	// Results of "Check connection" and "Test sign-in" (set by the
+	// application, never by the form): they apply to ConnectionHash().
+	CheckedHash     string `json:"checked_hash"`
+	CheckedAt       string `json:"checked_at"`
+	CheckError      string `json:"check_error"`
+	ClientAuthHash  string `json:"client_auth_hash"`
+	LoginTestedHash string `json:"login_tested_hash"`
 	// Rules grant application roles; the highest matching role applies,
 	// without a match the sign-in is refused.
 	Rules []SSORule `json:"rules"`
 }
 
+// SSOResultFields are set by the application, never by the form.
+var SSOResultFields = []string{"checked_hash", "checked_at", "check_error", "client_auth_hash", "login_tested_hash", "legacy_paths"}
+
+// SSO profiles.
+const (
+	ProviderKeycloak = "keycloak"
+	ProviderEntra    = "entra"
+	ProviderGeneric  = "generic"
+)
+
+// DefaultSSOScopes are requested when no scopes are configured.
+const DefaultSSOScopes = "openid profile email"
+
+// SSOSecretFromEnv is set when the client secret comes from the
+// environment; it then takes precedence over the stored one.
+var SSOSecretFromEnv bool
+
+// ConnectionHash identifies the connection data; a check applies to them.
+func (x SSO) ConnectionHash() string {
+	h := sha256.New()
+	secret := x.ClientSecretEnc
+	if SSOSecretFromEnv {
+		secret = "env"
+	}
+	for _, v := range []string{x.Provider, x.Issuer, x.ClientID, secret, x.Scopes} {
+		h.Write([]byte(v))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// Configured reports whether the connection data are complete.
+func (x SSO) Configured() bool {
+	return x.Issuer != "" && x.ClientID != "" && (x.ClientSecretEnc != "" || SSOSecretFromEnv)
+}
+
+// Checked reports whether the last connection check of the current data
+// succeeded.
+func (x SSO) Checked() bool { return x.CheckedHash == x.ConnectionHash() && x.CheckError == "" }
+
+// ActivationReady reports whether the binding may be active: a successful
+// check and, when the client could not be verified with client
+// credentials, a successful test sign-in.
+func (x SSO) ActivationReady() bool {
+	h := x.ConnectionHash()
+	return x.Checked() && (x.ClientAuthHash == h || x.LoginTestedHash == h)
+}
+
+// Status of the binding: not_configured, inactive, active, active_error.
+func (x SSO) Status() string {
+	switch {
+	case !x.Configured() && !x.Enabled:
+		return "not_configured"
+	case !x.Enabled:
+		return "inactive"
+	case x.CheckError != "":
+		return "active_error"
+	}
+	return "active"
+}
+
+// DefaultSSODisplayName is the provider name for "Sign in with …".
+func DefaultSSODisplayName(provider string) string {
+	switch provider {
+	case ProviderEntra:
+		return "Microsoft"
+	case ProviderGeneric:
+		return "OpenID Connect"
+	}
+	return "Keycloak"
+}
+
 // SSORule grants Role to members of a group or holders of a role.
 type SSORule struct {
-	Type      string `json:"type"`  // group, role (client role or roles claim), realm_role
-	Value     string `json:"value"` // group path or role name
+	// Type: group, role (client role or roles claim), realm_role, app_role.
+	Type  string `json:"type"`
+	Value string `json:"value"` // group path, object ID or role name
+	// ID binds the rule to the directory entry (renames keep the rule).
 	ID        string `json:"id,omitempty"`
+	Label     string `json:"label,omitempty"` // free label (Entra group IDs)
 	Subgroups bool   `json:"subgroups,omitempty"`
 	Role      string `json:"role"`
+	// Orphaned: the bound entry no longer exists in the directory.
+	Orphaned bool `json:"orphaned,omitempty"`
 }
 
 // Notifications configures alerts: who receives them and for which
@@ -247,9 +357,61 @@ func Defaults(defaultTimezone string) All {
 		Notifications: Notifications{Recipients: []string{}, Events: defaultEvents(), SendRecovery: true},
 		Mail: Mail{Mode: "off", Transport: "smtp", SMTPPort: 587, SMTPEncryption: "starttls", AccountType: "organizations",
 			AccountRoute: "graph", AccountSMTPHost: "smtp.office365.com"},
-		SSO: SSO{Rules: []SSORule{}},
+		SSO: defaultSSO(),
 	}
 }
+
+func defaultSSO() SSO {
+	return SSO{Provider: ProviderKeycloak, ProviderLogout: true, AutoCreate: true, DirectorySyncMinutes: 60,
+		Scopes: DefaultSSOScopes, ClaimGroups: "groups", ClaimUsername: "preferred_username", ClaimName: "name", ClaimEmail: "email",
+		ClockSkewSeconds: 60, MaxSessionHours: 12, Rules: []SSORule{}}
+}
+
+// migrateLegacySSO converts the single sign-on settings of versions before
+// 0.23 (no provider profile). A binding that was active stays active and
+// keeps the old redirect and logout addresses until the operator switches.
+func migrateLegacySSO(raw string) *SSO {
+	var probe map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw), &probe) != nil {
+		return nil
+	}
+	if _, ok := probe["provider"]; ok {
+		return nil
+	}
+	var old struct {
+		Enabled         bool      `json:"enabled"`
+		Issuer          string    `json:"issuer"`
+		ClientID        string    `json:"client_id"`
+		ClientSecretEnc string    `json:"client_secret_enc"`
+		ButtonLabel     string    `json:"button_label"`
+		AutoRedirect    bool      `json:"auto_redirect"`
+		Directory       bool      `json:"directory"`
+		Rules           []SSORule `json:"rules"`
+	}
+	if json.Unmarshal([]byte(raw), &old) != nil {
+		return nil
+	}
+	x := defaultSSO()
+	x.Enabled, x.ClientID, x.ClientSecretEnc, x.AutoRedirect, x.Directory = old.Enabled, old.ClientID, old.ClientSecretEnc, old.AutoRedirect, old.Directory
+	x.Issuer = strings.TrimRight(old.Issuer, "/")
+	if m := keycloakIssuer.FindStringSubmatch(x.Issuer); m != nil {
+		x.KeycloakServer, x.KeycloakRealm = m[1], m[2]
+	} else if x.Issuer != "" {
+		x.Provider = ProviderGeneric
+	}
+	x.DisplayName = strings.TrimSpace(old.ButtonLabel)
+	if old.Rules != nil {
+		x.Rules = old.Rules
+	}
+	x.LegacyPaths = x.Issuer != ""
+	if old.Enabled {
+		h := x.ConnectionHash()
+		x.CheckedHash, x.ClientAuthHash, x.LoginTestedHash = h, h, h
+	}
+	return &x
+}
+
+var keycloakIssuer = regexp.MustCompile(`^(https?://[^?#]+?)/realms/([^/?#]+)$`)
 
 // ValidationError lists invalid fields.
 type ValidationError struct{ Fields map[string]string }
@@ -325,6 +487,10 @@ func Load(ctx context.Context, db *sql.DB, cfg config.Config) (*Service, error) 
 			// the notifications section.
 			legacyMail = migrateLegacyMail(value)
 		case "sso":
+			if m := migrateLegacySSO(value); m != nil {
+				cur.SSO = *m
+				continue
+			}
 			target = &cur.SSO
 		case "system":
 			target = &cur.System
@@ -463,6 +629,20 @@ func (s *Service) UpdateSection(ctx context.Context, section string, raw json.Ra
 	}
 	s.current = next
 	return changed, nil
+}
+
+// UpdateSSO applies fn to the single sign-on settings without validation
+// (results of checks, activation state, path switch).
+func (s *Service) UpdateSSO(ctx context.Context, fn func(*SSO)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.current.SSO
+	fn(&next)
+	if err := s.persist(ctx, "sso", next); err != nil {
+		return err
+	}
+	s.current.SSO = next
+	return nil
 }
 
 // UpdateSSORules replaces the single sign-on rules (renamed groups or
@@ -661,41 +841,129 @@ func validate(section string, a *All, cfg config.Config) error {
 
 var groupPathPattern = regexp.MustCompile(`^/?[^\x00-\x1f]{1,500}$`)
 
+// NormalizeSSO trims and derives values (issuer from the profile fields)
+// and returns the field errors, like saving would.
+func NormalizeSSO(x *SSO) map[string]string {
+	f := map[string]string{}
+	validateSSO(x, f)
+	return f
+}
+
 func validateSSO(x *SSO, f map[string]string) {
-	x.Issuer = strings.TrimRight(strings.TrimSpace(x.Issuer), "/")
-	x.ClientID = strings.TrimSpace(x.ClientID)
-	x.ButtonLabel = strings.TrimSpace(x.ButtonLabel)
+	trim := func(p *string) { *p = strings.TrimSpace(*p) }
+	for _, p := range []*string{&x.DisplayName, &x.KeycloakServer, &x.KeycloakRealm, &x.EntraTenant, &x.Issuer, &x.ClientID,
+		&x.ClientSecretExpires, &x.Scopes, &x.ClaimGroups, &x.ClaimUsername, &x.ClaimName, &x.ClaimEmail} {
+		trim(p)
+	}
 	if x.Rules == nil {
 		x.Rules = []SSORule{}
 	}
-	if x.Issuer != "" {
-		u, err := url.Parse(x.Issuer)
-		if err != nil || u.Host == "" || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && !(u.Scheme == "http" && isLoopback(u.Hostname()))) {
+	switch x.Provider {
+	case ProviderKeycloak:
+		x.KeycloakServer = strings.TrimRight(x.KeycloakServer, "/")
+		if x.KeycloakServer != "" && !validIssuerURL(x.KeycloakServer) {
+			f["keycloak_server"] = "https:// URL of the server"
+		}
+		if x.KeycloakRealm != "" && !realmPattern.MatchString(x.KeycloakRealm) {
+			f["keycloak_realm"] = "invalid realm"
+		}
+		x.Issuer = ""
+		if x.KeycloakServer != "" && x.KeycloakRealm != "" {
+			x.Issuer = x.KeycloakServer + "/realms/" + url.PathEscape(x.KeycloakRealm)
+		}
+	case ProviderEntra:
+		x.Issuer = ""
+		if x.EntraTenant != "" {
+			low := strings.ToLower(x.EntraTenant)
+			if !validTenant(x.EntraTenant) || low == "common" || low == "organizations" || low == "consumers" {
+				f["entra_tenant"] = "directory ID or primary domain of the tenant"
+			} else {
+				x.Issuer = "https://login.microsoftonline.com/" + x.EntraTenant + "/v2.0"
+			}
+		}
+	case ProviderGeneric:
+		x.Issuer = strings.TrimRight(x.Issuer, "/")
+		if x.Issuer != "" && !validIssuerURL(x.Issuer) {
 			f["issuer"] = "https:// URL of the issuer"
 		}
+	default:
+		f["provider"] = "provider must be keycloak, entra or generic"
+	}
+	if x.DisplayName == "" {
+		x.DisplayName = DefaultSSODisplayName(x.Provider)
+	}
+	if len([]rune(x.DisplayName)) > 60 {
+		f["display_name"] = "at most 60 characters"
 	}
 	if len(x.ClientID) > 200 {
 		f["client_id"] = "at most 200 characters"
 	}
-	if len([]rune(x.ButtonLabel)) > 60 {
-		f["button_label"] = "at most 60 characters"
+	if x.ClientSecretExpires != "" {
+		if _, err := time.Parse("2006-01-02", x.ClientSecretExpires); err != nil {
+			f["client_secret_expires"] = "date YYYY-MM-DD"
+		}
+	}
+	if x.Scopes == "" {
+		x.Scopes = DefaultSSOScopes
+	}
+	if !strings.Contains(" "+x.Scopes+" ", " openid ") || len(x.Scopes) > 500 || strings.ContainsAny(x.Scopes, "\x00\r\n\"") {
+		f["scopes"] = "space-separated scopes including openid"
+	}
+	for key, p := range map[string]*string{"claim_groups": &x.ClaimGroups, "claim_username": &x.ClaimUsername, "claim_name": &x.ClaimName,
+		"claim_email": &x.ClaimEmail} {
+		if *p != "" && !claimPattern.MatchString(*p) {
+			f[key] = "claim name or dot path"
+		}
+	}
+	if x.ClaimGroups == "" {
+		x.ClaimGroups = "groups"
+	}
+	if x.ClaimUsername == "" {
+		x.ClaimUsername = "preferred_username"
+	}
+	if x.ClaimName == "" {
+		x.ClaimName = "name"
+	}
+	if x.ClaimEmail == "" {
+		x.ClaimEmail = "email"
+	}
+	if x.ClockSkewSeconds < 0 || x.ClockSkewSeconds > 120 {
+		f["clock_skew_seconds"] = "0 to 120 seconds"
+	}
+	if x.MaxSessionHours < 1 || x.MaxSessionHours > 720 {
+		f["max_session_hours"] = "1 to 720 hours"
+	}
+	if x.DirectorySyncMinutes < 5 || x.DirectorySyncMinutes > 1440 {
+		f["directory_sync_minutes"] = "5 to 1440 minutes"
+	}
+	if !x.Directory {
+		x.DirectorySync = false
 	}
 	if x.Enabled {
 		if x.Issuer == "" {
-			f["issuer"] = "required"
+			switch x.Provider {
+			case ProviderKeycloak:
+				if x.KeycloakServer == "" {
+					f["keycloak_server"] = "required"
+				}
+				if x.KeycloakRealm == "" {
+					f["keycloak_realm"] = "required"
+				}
+			case ProviderEntra:
+				f["entra_tenant"] = "required"
+			default:
+				f["issuer"] = "required"
+			}
 		}
 		if x.ClientID == "" {
 			f["client_id"] = "required"
 		}
-		if x.ClientSecretEnc == "" {
+		if x.ClientSecretEnc == "" && !SSOSecretFromEnv {
 			f["client_secret"] = "required"
 		}
 		if len(x.Rules) == 0 {
 			f["rules"] = "add at least one rule"
 		}
-	}
-	if x.AutoRedirect && !x.Enabled {
-		x.AutoRedirect = false
 	}
 	if len(x.Rules) > 200 {
 		f["rules"] = "at most 200 rules"
@@ -704,21 +972,22 @@ func validateSSO(x *SSO, f map[string]string) {
 	for i, r := range x.Rules {
 		r.Value = strings.TrimSpace(r.Value)
 		r.ID = strings.TrimSpace(r.ID)
+		r.Label = strings.TrimSpace(r.Label)
 		key := fmt.Sprintf("rules.%d", i)
 		switch r.Type {
 		case "group":
 			if !groupPathPattern.MatchString(r.Value) {
 				f[key] = "invalid group"
 			}
-		case "role", "realm_role":
+		case "role", "realm_role", "app_role":
 			r.Subgroups = false
 			if r.Value == "" || len(r.Value) > 255 || strings.ContainsAny(r.Value, "\x00\r\n") {
 				f[key] = "invalid role"
 			}
 		default:
-			f[key] = "type must be group, role or realm_role"
+			f[key] = "type must be group, role, realm_role or app_role"
 		}
-		if len(r.ID) > 100 {
+		if len(r.ID) > 100 || len([]rune(r.Label)) > 200 {
 			f[key] = "invalid id"
 		}
 		switch r.Role {
@@ -733,6 +1002,17 @@ func validateSSO(x *SSO, f map[string]string) {
 		seen[k] = true
 		x.Rules[i] = r
 	}
+}
+
+var (
+	realmPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
+	claimPattern = regexp.MustCompile(`^[A-Za-z0-9_:-]+(\.[A-Za-z0-9_:-]+){0,5}$`)
+)
+
+func validIssuerURL(v string) bool {
+	u, err := url.Parse(v)
+	return err == nil && u.Host != "" && u.RawQuery == "" && u.Fragment == "" &&
+		(u.Scheme == "https" || (u.Scheme == "http" && isLoopback(u.Hostname())))
 }
 
 func isLoopback(h string) bool { return h == "localhost" || h == "127.0.0.1" || h == "::1" }

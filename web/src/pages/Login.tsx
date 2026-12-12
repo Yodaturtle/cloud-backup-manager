@@ -24,7 +24,9 @@ export function LoginPage() {
   const [error, setError] = useState(ssoError ? tryT("error." + ssoError) ?? t("error.SSO_FAILED") : "");
   const sso = session?.sso;
   const from = (location.state as { from?: string } | null)?.from;
-  const ssoURL = "/api/v1/auth/oidc/start?return=" + encodeURIComponent(from && from !== "/login" ? from : "/");
+  const ssoURL = "/auth/oidc/login?return=" + encodeURIComponent(from && from !== "/login" ? from : "/");
+  // Provider unreachable or a transient failure: offer a retry.
+  const retry = ssoError === "SSO_PROVIDER" || ssoError === "SSO_TARGET_BLOCKED" || ssoError === "SSO_FAILED" || ssoError === "SSO_STATE";
   // The local sign-in stays reachable with ?local=1 (e.g. when the identity
   // provider is down); after a logout or an error the page waits.
   const local = params.get("local") === "1";
@@ -91,7 +93,8 @@ export function LoginPage() {
         {error && <Alert kind="error">{error}</Alert>}
         {sso && (
           <>
-            <a className="btn btn-primary btn-block btn-large" href={ssoURL}>{sso.label || t("login.sso_default")}</a>
+            <a className="btn btn-primary btn-block btn-large" href={ssoURL}>
+              {retry ? t("login.sso_retry") : t("login.sso_with", { name: sso.label || t("login.sso_default") })}</a>
             {showLocal && <p className="divider-text">{t("login.or")}</p>}
           </>
         )}

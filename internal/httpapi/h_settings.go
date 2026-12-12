@@ -13,17 +13,23 @@ import (
 
 // settingsGet returns all sections. Non-administrators only receive the
 // general section, which the UI needs for display purposes.
-func (a *API) settingsGet(w http.ResponseWriter, r *http.Request) {
+func (a *API) settingsGet(w http.ResponseWriter, r *http.Request) { a.settingsGetWith(w, r, nil) }
+
+func (a *API) settingsGetWith(w http.ResponseWriter, r *http.Request, extra map[string]any) {
 	s := a.settings.Get()
 	if currentUser(r).Role != users.RoleAdministrator {
 		writeJSON(w, http.StatusOK, map[string]any{"general": s.General, "locked": a.settings.Locked()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	out := map[string]any{
 		"general": s.General, "authentication": s.Authentication, "security": s.Security,
 		"storage": s.Storage, "retention": s.Retention, "system": s.System, "locked": a.settings.Locked(),
 		"notifications": notificationView(s.Notifications), "mail": a.mailView(s.Mail), "sso": a.ssoView(s.SSO),
-	})
+	}
+	for k, v := range extra {
+		out[k] = v
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // settingsUpdate patches one section. Authentication and security changes
@@ -63,6 +69,7 @@ func (a *API) settingsUpdate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	prevSSO := a.settings.Get().SSO
 	if section == "authentication" || section == "security" || section == "notifications" || section == "sso" || section == "retention" || section == "mail" {
 		if !a.requireStepUp(w, r) {
 			return
@@ -93,6 +100,10 @@ func (a *API) settingsUpdate(w http.ResponseWriter, r *http.Request) {
 	if section == "security" {
 		// Shortened privileged session timeouts apply immediately.
 		a.priv.Sweep()
+	}
+	if section == "sso" {
+		a.settingsGetWith(w, r, map[string]any{"sso_activation": a.ssoAfterSave(r, prevSSO)})
+		return
 	}
 	a.settingsGet(w, r)
 }

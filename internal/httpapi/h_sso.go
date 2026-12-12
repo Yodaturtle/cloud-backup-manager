@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -29,31 +30,44 @@ var SSOCheckInterval = 5 * time.Minute
 // ssoView never exposes the encrypted client secret and adds the URLs that
 // have to be registered at the identity provider.
 func (a *API) ssoView(x settings.SSO) map[string]any {
-	ext := strings.TrimRight(a.settings.Get().General.ExternalURL, "/")
+	ext := a.settings.Get().General.ExternalURL
 	rules := x.Rules
 	if rules == nil {
 		rules = []settings.SSORule{}
 	}
-	v := map[string]any{"enabled": x.Enabled, "issuer": x.Issuer, "client_id": x.ClientID, "has_client_secret": x.ClientSecretEnc != "",
-		"button_label": x.ButtonLabel, "auto_redirect": x.AutoRedirect, "link_by_username": x.LinkByUsername, "directory": x.Directory,
+	v := map[string]any{"enabled": x.Enabled, "status": x.Status(), "provider": x.Provider, "display_name": x.DisplayName,
+		"keycloak_server": x.KeycloakServer, "keycloak_realm": x.KeycloakRealm, "entra_tenant": x.EntraTenant, "issuer": x.Issuer,
+		"client_id": x.ClientID, "has_client_secret": x.ClientSecretEnc != "", "client_secret_env": a.sso.EnvSecret != "",
+		"client_secret_expires": x.ClientSecretExpires, "auto_redirect": x.AutoRedirect, "provider_logout": x.ProviderLogout,
+		"auto_create": x.AutoCreate, "link_by_email": x.LinkByEmail, "directory": x.Directory, "directory_sync": x.DirectorySync,
+		"directory_sync_minutes": x.DirectorySyncMinutes, "scopes": x.Scopes, "claim_groups": x.ClaimGroups,
+		"claim_username": x.ClaimUsername, "claim_name": x.ClaimName, "claim_email": x.ClaimEmail,
+		"clock_skew_seconds": x.ClockSkewSeconds, "max_session_hours": x.MaxSessionHours, "legacy_paths": x.LegacyPaths,
+		"checked": x.Checked(), "checked_at": x.CheckedAt, "check_error": x.CheckError, "activation_ready": x.ActivationReady(),
+		"client_auth": x.ClientAuthHash == x.ConnectionHash(), "login_tested": x.LoginTestedHash == x.ConnectionHash(),
 		"rules": rules, "keycloak": sso.AdminBase(x.Issuer) != ""}
-	if ext != "" {
-		v["redirect_uri"] = sso.RedirectURI(ext)
-		v["post_logout_uri"] = ext + "/login?logged_out=1"
-		v["backchannel_logout_uri"] = ext + "/api/v1/auth/oidc/backchannel-logout"
-		v["web_origin"] = ext
+	if p := sso.PathsFor(ext, false); p.Base != "" {
+		v["paths"] = p
+		if x.LegacyPaths {
+			v["legacy"] = sso.PathsFor(ext, true)
+		}
 	}
 	return v
 }
 
+// ssoViewOnly are keys of the view that a client cannot set.
+var ssoViewOnly = []string{"client_secret_enc", "has_client_secret", "client_secret_env", "status", "issuer_derived", "checked", "activation_ready",
+	"client_auth", "login_tested", "paths", "legacy", "keycloak"}
+
 // prepareSSOSettings converts "client_secret"/"clear_client_secret" into
-// the stored form; the encrypted field cannot be set by a client.
+// the stored form; the encrypted field and the check results cannot be set
+// by a client.
 func (a *API) prepareSSOSettings(raw json.RawMessage) (json.RawMessage, error) {
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, err
 	}
-	for _, k := range []string{"client_secret_enc", "has_client_secret", "redirect_uri", "post_logout_uri", "backchannel_logout_uri", "web_origin", "keycloak"} {
+	for _, k := range append(append([]string{}, ssoViewOnly...), settings.SSOResultFields...) {
 		delete(m, k)
 	}
 	var secret string
@@ -76,6 +90,118 @@ func (a *API) prepareSSOSettings(raw json.RawMessage) (json.RawMessage, error) {
 	return json.Marshal(m)
 }
 
+// ssoAfterSave applies "saving is not activating": activating requires a
+// successful check (run now if needed) and, without client credentials, a
+// successful test sign-in; changed connection data of an active binding
+// are checked right after saving. It returns what happened for the UI.
+func (a *API) ssoAfterSave(r *http.Request, prev settings.SSO) map[string]any {
+	cur := a.settings.Get().SSO
+	connChanged := cur.ConnectionHash() != prev.ConnectionHash()
+	if !cur.Enabled || (!connChanged && prev.Enabled && cur.ActivationReady()) {
+		if connChanged {
+			a.sso.ResetDirectory()
+		}
+		return map[string]any{"result": "saved"}
+	}
+	res := a.recordSSOCheck(r.Context(), a.sso.Check(r.Context()))
+	cur = a.settings.Get().SSO
+	activating := !prev.Enabled
+	switch {
+	case cur.ActivationReady():
+		return map[string]any{"result": "active", "check": res}
+	case activating:
+		a.settings.UpdateSSO(r.Context(), func(x *settings.SSO) { x.Enabled = false })
+		reason := "check_failed"
+		if res.OK {
+			reason = "login_test_required"
+		}
+		return map[string]any{"result": "not_activated", "reason": reason, "check": res}
+	}
+	// Active binding with changed connection data that failed the check:
+	// the UI asks whether to keep it active or deactivate it.
+	return map[string]any{"result": "check_failed", "check": res}
+}
+
+// recordSSOCheck stores the result of a connection check for the current
+// connection data.
+func (a *API) recordSSOCheck(ctx context.Context, res *sso.CheckResult) *sso.CheckResult {
+	errText := ""
+	if !res.OK {
+		for _, it := range res.Items {
+			if !it.OK && it.Key == "discovery" {
+				errText = it.Detail
+			}
+		}
+		if errText == "" {
+			errText = "check failed"
+		}
+	}
+	a.settings.UpdateSSO(ctx, func(x *settings.SSO) {
+		if x.ConnectionHash() != res.Hash {
+			return
+		}
+		x.CheckedHash, x.CheckedAt, x.CheckError = res.Hash, time.Now().UTC().Format(time.RFC3339), errText
+		if res.ClientAuth {
+			x.ClientAuthHash = res.Hash
+		} else if x.ClientAuthHash == res.Hash {
+			x.ClientAuthHash = ""
+		}
+	})
+	return res
+}
+
+// ssoCheck runs "Check connection" for the saved settings.
+func (a *API) ssoCheck(w http.ResponseWriter, r *http.Request) {
+	var body struct{}
+	if !decode(w, r, &body) {
+		return
+	}
+	res := a.recordSSOCheck(r.Context(), a.sso.Check(r.Context()))
+	a.audit.Record(r.Context(), audit.Event{Actor: actor(r), Action: "sso.checked", Category: audit.CategorySecurity, EntityType: "settings",
+		EntityID: "sso", Success: res.OK})
+	writeJSON(w, http.StatusOK, map[string]any{"check": res, "sso": a.ssoView(a.settings.Get().SSO)})
+}
+
+// ssoTestStart returns the address of a test sign-in in a new window; the
+// result is bound to the administrator's session.
+func (a *API) ssoTestStart(w http.ResponseWriter, r *http.Request) {
+	var body struct{}
+	if !decode(w, r, &body) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"url": sso.LoginPath + "?purpose=test"})
+}
+
+// ssoTestResult returns the last test sign-in of this session.
+func (a *API) ssoTestResult(w http.ResponseWriter, r *http.Request) {
+	res := a.sso.TakeTest(currentSession(r).ID)
+	if res == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"result": nil})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"result": res, "sso": a.ssoView(a.settings.Get().SSO)})
+}
+
+// ssoSwitchPaths moves from the addresses of versions before 0.23 to the
+// current ones (after the operator updated them at the provider).
+func (a *API) ssoSwitchPaths(w http.ResponseWriter, r *http.Request) {
+	var body struct{}
+	if !decode(w, r, &body) {
+		return
+	}
+	if !a.requireStepUp(w, r) {
+		return
+	}
+	if err := a.settings.UpdateSSO(r.Context(), func(x *settings.SSO) { x.LegacyPaths = false }); err != nil {
+		a.internalError(w, r, err)
+		return
+	}
+	a.sso.ResetProvider()
+	a.audit.Record(r.Context(), audit.Event{Actor: actor(r), Action: "settings.updated", Category: audit.CategorySecurity, EntityType: "settings",
+		EntityID: "sso", Success: true, Metadata: map[string]any{"changed_fields": []string{"legacy_paths"}}})
+	writeJSON(w, http.StatusOK, map[string]any{"sso": a.ssoView(a.settings.Get().SSO)})
+}
+
 func (a *API) stateCookieName() string {
 	if a.cfg.InsecureCookies {
 		return "cbm_oidc"
@@ -96,7 +222,8 @@ func ssoErrorCode(err error) string {
 	if netguard.IsBlocked(err) {
 		return "SSO_TARGET_BLOCKED"
 	}
-	for _, e := range []error{sso.ErrDisabled, sso.ErrNoExternalURL, sso.ErrProvider, sso.ErrState, sso.ErrToken, sso.ErrStaleAuth, sso.ErrTooManyPending} {
+	for _, e := range []error{sso.ErrDisabled, sso.ErrNoExternalURL, sso.ErrProvider, sso.ErrState, sso.ErrToken, sso.ErrStaleAuth, sso.ErrTooManyPending,
+		sso.ErrGroupOverage, sso.ErrTenant} {
 		if errors.Is(err, e) {
 			return e.Error()
 		}
@@ -105,6 +232,13 @@ func ssoErrorCode(err error) string {
 }
 
 func (a *API) ssoFail(w http.ResponseWriter, r *http.Request, purpose, code string) {
+	if purpose == "test" {
+		if sess := currentSession(a.loadSession(r)); sess != nil {
+			a.sso.StoreTest(sess.ID, &sso.TestResult{At: time.Now(), Error: code})
+		}
+		http.Redirect(w, r, "/auth/done?result=test", http.StatusSeeOther)
+		return
+	}
 	if purpose == "stepup" {
 		http.Redirect(w, r, "/auth/done?result=error&code="+code, http.StatusSeeOther)
 		return
@@ -115,7 +249,7 @@ func (a *API) ssoFail(w http.ResponseWriter, r *http.Request, purpose, code stri
 // oidcStart redirects the browser to the identity provider.
 func (a *API) oidcStart(w http.ResponseWriter, r *http.Request) {
 	purpose := r.URL.Query().Get("purpose")
-	if purpose != "stepup" {
+	if purpose != "stepup" && purpose != "test" {
 		purpose = "login"
 	}
 	if !a.settings.Get().System.Initialized {
@@ -123,10 +257,10 @@ func (a *API) oidcStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sessionID := ""
-	if purpose == "stepup" {
+	if purpose == "stepup" || purpose == "test" {
 		r = a.loadSession(r)
 		u, sess := currentUser(r), currentSession(r)
-		if u == nil || sess == nil || !u.SSO {
+		if u == nil || sess == nil || (purpose == "stepup" && !u.SSO) || (purpose == "test" && u.Role != users.RoleAdministrator) {
 			a.ssoFail(w, r, purpose, "UNAUTHENTICATED")
 			return
 		}
@@ -205,12 +339,18 @@ func (a *API) oidcCallback(w http.ResponseWriter, r *http.Request) {
 		a.ssoFail(w, r, purpose, code)
 		return
 	}
+	purpose = a.sso.Purpose(state)
 	res, err := a.sso.Finish(r.Context(), state, q.Get("code"))
 	if err != nil {
+		if res != nil {
+			purpose = res.Purpose
+		}
 		a.log.Warn("single sign-on failed", "error", err)
-		a.authLog.Write(authlog.Failed, clientIP(r), "", "method", "oidc", "reason", strings.ToLower(ssoErrorCode(err)))
-		a.audit.Record(r.Context(), audit.Event{Actor: audit.Actor{SourceIP: clientIP(r)}, Action: "login", Category: audit.CategorySecurity,
-			EntityType: "user", Success: false, Metadata: map[string]any{"method": "oidc", "reason": ssoErrorCode(err)}})
+		if purpose != "test" {
+			a.authLog.Write(authlog.Failed, clientIP(r), "", "method", "oidc", "reason", strings.ToLower(ssoErrorCode(err)))
+			a.audit.Record(r.Context(), audit.Event{Actor: audit.Actor{SourceIP: clientIP(r)}, Action: "login", Category: audit.CategorySecurity,
+				EntityType: "user", Success: false, Metadata: map[string]any{"method": "oidc", "reason": ssoErrorCode(err)}})
+		}
 		a.ssoFail(w, r, purpose, ssoErrorCode(err))
 		return
 	}
@@ -218,13 +358,12 @@ func (a *API) oidcCallback(w http.ResponseWriter, r *http.Request) {
 	cfg := a.settings.Get().SSO
 	a.sso.RecordSeen(r.Context(), res.Claims)
 	role := sso.Evaluate(cfg.Rules, res.Claims)
-	if purpose == "stepup" {
+	switch purpose {
+	case "stepup":
 		a.oidcStepUp(w, r, res, role)
 		return
-	}
-	u, err := a.users.GetByOIDC(r.Context(), cfg.Issuer, res.Claims.Subject)
-	if err != nil && !errors.Is(err, users.ErrNotFound) {
-		a.internalError(w, r, err)
+	case "test":
+		a.oidcTestResult(w, r, res, role)
 		return
 	}
 	denied := func(reason, code, username string) {
@@ -238,12 +377,33 @@ func (a *API) oidcCallback(w http.ResponseWriter, r *http.Request) {
 		denied("no_role", "SSO_NO_ACCESS", res.Claims.Username)
 		return
 	}
-	if u == nil {
-		if u, err = a.provisionSSOUser(r, res.Claims, role); err != nil {
-			if errors.Is(err, users.ErrUsernameTaken) {
-				denied("username_taken", "SSO_USERNAME_TAKEN", res.Claims.Username)
-				return
-			}
+	u, how, err := a.accountFor(r.Context(), res.Claims, false)
+	switch {
+	case errors.Is(err, errAmbiguousEmail):
+		denied("ambiguous_email", "SSO_NO_ACCESS", res.Claims.Username)
+		return
+	case err != nil:
+		a.internalError(w, r, err)
+		return
+	case u == nil && !cfg.AutoCreate:
+		denied("no_account", "SSO_NO_ACCESS", res.Claims.Username)
+		return
+	case u == nil:
+		if u, err = a.createSSOUser(r, res.Claims, role); err != nil {
+			a.internalError(w, r, err)
+			return
+		}
+	case how == "email":
+		if err := a.users.LinkOIDC(r.Context(), u.ID, users.ProviderID, res.Claims.Subject); err != nil {
+			denied("link_refused", "SSO_NO_ACCESS", u.Username)
+			return
+		}
+		a.priv.EndForUser(u.ID)
+		a.sessions.DeleteForUser(r.Context(), u.ID, "")
+		a.audit.Record(r.Context(), audit.Event{Actor: audit.Actor{UserID: u.ID, Username: u.Username, SourceIP: clientIP(r)},
+			Action: "user.sso_linked", Category: audit.CategorySecurity, EntityType: "user", EntityID: u.ID, Success: true,
+			Metadata: map[string]any{"subject": res.Claims.Subject, "by": "email"}})
+		if u, err = a.users.Get(r.Context(), u.ID); err != nil {
 			a.internalError(w, r, err)
 			return
 		}
@@ -252,7 +412,7 @@ func (a *API) oidcCallback(w http.ResponseWriter, r *http.Request) {
 		denied("disabled", "SSO_ACCOUNT_DISABLED", u.Username)
 		return
 	}
-	if err := a.users.SyncFromProvider(r.Context(), u.ID, displayNameFor(res.Claims, u.Username), role); err != nil && !errors.Is(err, users.ErrLastAdmin) {
+	if err := a.users.SyncFromProvider(r.Context(), u.ID, displayNameFor(res.Claims, u.Username), emailFor(res.Claims), role); err != nil && !errors.Is(err, users.ErrLastAdmin) {
 		a.internalError(w, r, err)
 		return
 	}
@@ -275,29 +435,93 @@ func (a *API) oidcCallback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, res.Return, http.StatusSeeOther)
 }
 
-// provisionSSOUser creates the account at the first sign-in or links an
-// existing local account with the same username (if enabled).
-func (a *API) provisionSSOUser(r *http.Request, c sso.Claims, role string) (*users.User, error) {
-	cfg := a.settings.Get().SSO
-	base := usernameFor(c)
-	if existing, err := a.users.GetByUsername(r.Context(), base); err == nil && cfg.LinkByUsername && !existing.SSO {
-		if err := a.users.LinkOIDC(r.Context(), existing.ID, cfg.Issuer, c.Subject); err != nil {
-			return nil, err
-		}
-		a.priv.EndForUser(existing.ID)
-		a.sessions.DeleteForUser(r.Context(), existing.ID, "")
-		a.audit.Record(r.Context(), audit.Event{Actor: audit.Actor{UserID: existing.ID, Username: existing.Username, SourceIP: clientIP(r)},
-			Action: "user.sso_linked", Category: audit.CategorySecurity, EntityType: "user", EntityID: existing.ID, Success: true,
-			Metadata: map[string]any{"subject": c.Subject}})
-		return a.users.Get(r.Context(), existing.ID)
+var errAmbiguousEmail = errors.New("several local accounts have this e-mail address")
+
+// accountFor finds the account of a sign-in: the linked account, else
+// (with "link by e-mail" and a verified address) exactly one unlinked local
+// account with that address. how is "linked", "email" or "" (none).
+func (a *API) accountFor(ctx context.Context, c sso.Claims, _ bool) (*users.User, string, error) {
+	u, err := a.users.GetByOIDC(ctx, users.ProviderID, c.Subject)
+	if err == nil {
+		return u, "linked", nil
 	}
+	if !errors.Is(err, users.ErrNotFound) {
+		return nil, "", err
+	}
+	cfg := a.settings.Get().SSO
+	if !cfg.LinkByEmail || !c.EmailVerified || c.Email == "" {
+		return nil, "", nil
+	}
+	cands, err := a.users.LinkCandidatesByEmail(ctx, c.Email)
+	if err != nil {
+		return nil, "", err
+	}
+	switch len(cands) {
+	case 0:
+		return nil, "", nil
+	case 1:
+		return cands[0], "email", nil
+	}
+	return nil, "", errAmbiguousEmail
+}
+
+func emailFor(c sso.Claims) string {
+	if len(c.Email) > 254 || !strings.Contains(c.Email, "@") {
+		return ""
+	}
+	return c.Email
+}
+
+// oidcTestResult stores the outcome of a test sign-in: claims (no tokens),
+// matching rules, the resulting role and the account that would be used.
+func (a *API) oidcTestResult(w http.ResponseWriter, r *http.Request, res *sso.Result, role string) {
+	cfg := a.settings.Get().SSO
+	tr := &sso.TestResult{At: time.Now(), OK: true, Claims: res.Claims.Raw, Subject: res.Claims.Subject, Groups: res.Claims.Groups,
+		Roles: res.Claims.Roles, RealmRoles: res.Claims.RealmRoles, Matched: []settings.SSORule{}, Role: role}
+	for _, rule := range cfg.Rules {
+		if sso.Evaluate([]settings.SSORule{rule}, res.Claims) != "" {
+			tr.Matched = append(tr.Matched, rule)
+		}
+	}
+	for _, k := range []string{"nonce", "at_hash", "c_hash", "sid", "session_state"} {
+		delete(tr.Claims, k)
+	}
+	u, how, err := a.accountFor(r.Context(), res.Claims, true)
+	switch {
+	case errors.Is(err, errAmbiguousEmail):
+		tr.Account = map[string]any{"action": "ambiguous"}
+	case u != nil:
+		tr.Account = map[string]any{"action": how, "username": u.Username, "display_name": u.DisplayName}
+	case role != "" && cfg.AutoCreate:
+		tr.Account = map[string]any{"action": "create", "username": usernameFor(res.Claims)}
+	default:
+		tr.Account = map[string]any{"action": "denied"}
+	}
+	a.sso.StoreTest(res.SessionID, tr)
+	// The test applies to the saved connection data.
+	if hash := cfg.ConnectionHash(); true {
+		a.settings.UpdateSSO(r.Context(), func(x *settings.SSO) {
+			if x.ConnectionHash() == hash {
+				x.LoginTestedHash = hash
+			}
+		})
+	}
+	a.audit.Record(r.Context(), audit.Event{Actor: audit.Actor{SourceIP: clientIP(r)}, Action: "sso.login_tested", Category: audit.CategorySecurity,
+		EntityType: "settings", EntityID: "sso", Success: true, Metadata: map[string]any{"subject": res.Claims.Subject, "role": role}})
+	http.Redirect(w, r, "/auth/done?result=test", http.StatusSeeOther)
+}
+
+// createSSOUser creates the account at the first sign-in. A taken
+// username gets a digit appended; the e-mail address stays unchanged.
+func (a *API) createSSOUser(r *http.Request, c sso.Claims, role string) (*users.User, error) {
+	base := usernameFor(c)
 	for i := 1; i < 100; i++ {
 		name := base
 		if i > 1 {
-			name = fmt.Sprintf("%s-%d", base, i)
+			name = fmt.Sprintf("%s%d", base, i)
 		}
 		u := &users.User{ID: ids.New(), Username: name, DisplayName: displayNameFor(c, name), Role: role, Enabled: true,
-			Theme: "system", OIDCIssuer: cfg.Issuer, OIDCSubject: c.Subject}
+			Theme: "system", Email: emailFor(c), OIDCSubject: c.Subject}
 		err := a.users.Create(r.Context(), u)
 		if errors.Is(err, users.ErrUsernameTaken) {
 			continue
@@ -320,15 +544,14 @@ func (a *API) oidcStepUp(w http.ResponseWriter, r *http.Request, res *sso.Result
 		return
 	}
 	u, err := a.users.Get(r.Context(), sess.UserID)
-	cfg := a.settings.Get().SSO
-	if err != nil || u.OIDCSubject != res.Claims.Subject || u.OIDCIssuer != cfg.Issuer || role == "" || !u.Enabled {
+	if err != nil || u.OIDCSubject != res.Claims.Subject || role == "" || !u.Enabled {
 		a.authLog.Write(authlog.Failed, clientIP(r), res.Claims.Username, "method", "oidc", "reason", "wrong_account", "context", "step_up")
 		a.audit.Record(r.Context(), audit.Event{Actor: audit.Actor{SourceIP: clientIP(r)}, Action: "step_up", Category: audit.CategorySecurity,
 			EntityType: "user", EntityID: sess.UserID, Success: false, Metadata: map[string]any{"method": "oidc"}})
 		a.ssoFail(w, r, "stepup", "SSO_WRONG_ACCOUNT")
 		return
 	}
-	a.users.SyncFromProvider(r.Context(), u.ID, displayNameFor(res.Claims, u.Username), role)
+	a.users.SyncFromProvider(r.Context(), u.ID, displayNameFor(res.Claims, u.Username), emailFor(res.Claims), role)
 	a.sessions.MarkStepUp(r.Context(), sess.ID)
 	a.sessions.SetOIDC(r.Context(), sess.ID, auth.OIDCState{SID: res.Claims.SessionID, RefreshEnc: a.sso.SealToken(res.Tokens.Refresh),
 		IDTokenEnc: a.sso.SealToken(res.Tokens.IDToken)})
@@ -358,7 +581,7 @@ func (a *API) oidcBackchannelLogout(w http.ResponseWriter, r *http.Request) {
 	if sid != "" {
 		userIDs, _ = a.sessions.UsersByOIDCSID(r.Context(), sid)
 		ended, _ = a.sessions.DeleteByOIDCSID(r.Context(), sid)
-	} else if u, err := a.users.GetByOIDC(r.Context(), a.settings.Get().SSO.Issuer, sub); err == nil {
+	} else if u, err := a.users.GetByOIDC(r.Context(), users.ProviderID, sub); err == nil {
 		userIDs = []string{u.ID}
 		ended, _ = a.sessions.DeleteForUser(r.Context(), u.ID, "")
 	}
@@ -371,6 +594,31 @@ func (a *API) oidcBackchannelLogout(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+// oidcFrontchannelLogout ends the sessions of a provider session (OpenID
+// Connect Front-Channel Logout): called in an invisible frame of the
+// provider with iss and sid, without a session of its own; idempotent.
+func (a *API) oidcFrontchannelLogout(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	iss, sid := r.URL.Query().Get("iss"), r.URL.Query().Get("sid")
+	if a.sso.FrontChannelIssuer(iss) && sid != "" && len(sid) <= 500 {
+		userIDs, _ := a.sessions.UsersByOIDCSID(r.Context(), sid)
+		ended, _ := a.sessions.DeleteByOIDCSID(r.Context(), sid)
+		for _, id := range userIDs {
+			a.priv.EndForUser(id)
+			a.audit.Record(r.Context(), audit.Event{Actor: audit.Actor{UserID: id, SourceIP: clientIP(r)}, Action: "logout",
+				Category: audit.CategorySecurity, EntityType: "user", EntityID: id, Success: true,
+				Metadata: map[string]any{"method": "oidc_frontchannel", "sessions_ended": ended}})
+		}
+	}
+	// The provider shows this page in a frame of its own origin.
+	if u, err := url.Parse(a.settings.Get().SSO.Issuer); err == nil && u.Host != "" {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors "+u.Scheme+"://"+u.Host)
+		w.Header().Del("X-Frame-Options")
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Write([]byte("<!doctype html><title>Signed out</title>"))
+}
+
 var ssoChecks sync.Map // session ID → *sync.Mutex
 
 // checkSSOSession re-validates a single sign-on session at the provider at
@@ -381,6 +629,14 @@ var ssoChecks sync.Map // session ID → *sync.Mutex
 func (a *API) checkSSOSession(ctx context.Context, sess *auth.Session, u *users.User) (*users.User, bool) {
 	st, err := a.sessions.GetOIDC(ctx, sess.ID)
 	if err != nil {
+		return nil, false
+	}
+	if max := time.Duration(a.settings.Get().SSO.MaxSessionHours) * time.Hour; max > 0 && time.Since(sess.CreatedAt) > max {
+		a.sessions.Delete(ctx, sess.ID)
+		a.priv.EndForUser(u.ID)
+		a.audit.Record(ctx, audit.Event{Actor: audit.Actor{UserID: u.ID, Username: u.Username}, Action: "session.ended",
+			Category: audit.CategorySecurity, EntityType: "user", EntityID: u.ID, Success: true,
+			Metadata: map[string]any{"method": "oidc", "reason": "max_session_duration"}})
 		return nil, false
 	}
 	if st.CheckedAt != nil && time.Since(*st.CheckedAt) < SSOCheckInterval {
@@ -419,7 +675,7 @@ func (a *API) checkSSOSession(ctx context.Context, sess *auth.Session, u *users.
 		return u, true
 	}
 	cfg := a.settings.Get().SSO
-	if claims.Subject != u.OIDCSubject || cfg.Issuer != u.OIDCIssuer {
+	if claims.Subject != u.OIDCSubject {
 		return end("subject_mismatch")
 	}
 	role := sso.Evaluate(cfg.Rules, claims)
@@ -429,7 +685,7 @@ func (a *API) checkSSOSession(ctx context.Context, sess *auth.Session, u *users.
 	if role != u.Role {
 		a.priv.EndForUser(u.ID)
 	}
-	if err := a.users.SyncFromProvider(ctx, u.ID, displayNameFor(claims, u.Username), role); err != nil && !errors.Is(err, users.ErrLastAdmin) {
+	if err := a.users.SyncFromProvider(ctx, u.ID, displayNameFor(claims, u.Username), emailFor(claims), role); err != nil && !errors.Is(err, users.ErrLastAdmin) {
 		a.log.Warn("single sign-on account not updated", "error", err)
 	}
 	sid := claims.SessionID
@@ -496,8 +752,7 @@ func (a *API) formSSO(w http.ResponseWriter, r *http.Request) (settings.SSO, boo
 		writeFieldErrors(w, map[string]string{"body": "invalid settings"})
 		return cfg, false
 	}
-	cfg.Issuer = strings.TrimRight(strings.TrimSpace(cfg.Issuer), "/")
-	cfg.ClientID = strings.TrimSpace(cfg.ClientID)
+	settings.NormalizeSSO(&cfg)
 	return cfg, true
 }
 
@@ -545,41 +800,4 @@ func (a *API) ssoDirectoryForm(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "warnings": warnings, "directory": cfg.Directory, "rules": rules})
-}
-
-// ssoTest checks the entered (unsaved) settings: discovery and, if
-// enabled, reading the directory.
-func (a *API) ssoTest(w http.ResponseWriter, r *http.Request) {
-	cfg, ok := a.formSSO(w, r)
-	if !ok {
-		return
-	}
-	info, err := a.sso.CheckWith(r.Context(), cfg)
-	if err != nil {
-		writeErrorDetail(w, http.StatusBadGateway, "SSO_TEST_FAILED", err.Error(), map[string]any{"reason": ssoErrorCode(err)})
-		return
-	}
-	out := map[string]any{}
-	for k, v := range info {
-		out[k] = v
-	}
-	if cfg.Directory {
-		d, err := a.sso.ReadDirectoryWith(r.Context(), cfg, true)
-		groups, roles := 0, 0
-		warnings := []string{}
-		if err != nil {
-			warnings = append(warnings, "PROVIDER:"+err.Error())
-		} else {
-			warnings = append(warnings, d.Warnings...)
-			for _, e := range d.Entries {
-				if e.Type == "group" {
-					groups++
-				} else {
-					roles++
-				}
-			}
-		}
-		out["directory"] = map[string]any{"groups": groups, "roles": roles, "warnings": warnings}
-	}
-	writeJSON(w, http.StatusOK, out)
 }

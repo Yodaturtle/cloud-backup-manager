@@ -192,38 +192,79 @@ func TestSingleSignOn(t *testing.T) {
 		t.Fatalf("setup: %d %v", code, m)
 	}
 	admin.session()
-	ssoCfg := map[string]any{"enabled": true, "issuer": realm.Issuer, "client_id": "cbm", "client_secret": realm.ClientSecret,
-		"button_label": "", "auto_redirect": false, "link_by_username": false, "directory": true,
+	ssoCfg := map[string]any{"enabled": true, "provider": "keycloak", "keycloak_server": kc, "keycloak_realm": "cbm-test",
+		"client_id": "cbm", "client_secret": realm.ClientSecret, "auto_redirect": false, "auto_create": true, "link_by_email": true,
+		"provider_logout": true, "directory": true,
 		"rules": []map[string]any{
 			{"type": "group", "value": "/Company/IT", "id": realm.Groups["IT"], "subgroups": true, "role": "viewer"},
 			{"type": "role", "value": "backup-admin", "role": "administrator"},
 			{"type": "role", "value": "backup-operator", "role": "operator"},
 		}}
-	// The identity provider runs on this machine: refused until loopback
-	// targets are allowed (development switch).
-	if code, m := admin.api("POST", "/api/v1/sso/test", ssoCfg); code != http.StatusBadGateway || m["error"].(map[string]any)["detail"].(map[string]any)["reason"] != "SSO_TARGET_BLOCKED" {
-		t.Fatalf("loopback provider not refused: %d %v", code, m)
+	// Saving is not activating: the identity provider runs on this machine
+	// and is refused until loopback targets are allowed (development
+	// switch), so the check fails and the binding stays inactive.
+	code, m := admin.api("PATCH", "/api/v1/settings/sso", ssoCfg)
+	act, _ := m["sso_activation"].(map[string]any)
+	if code != 200 || act["result"] != "not_activated" || act["reason"] != "check_failed" || m["sso"].(map[string]any)["status"] != "inactive" {
+		t.Fatalf("activation with failing check: %d %v", code, m)
+	}
+	if st.Get().SSO.Issuer != realm.Issuer {
+		t.Fatalf("issuer not derived: %q", st.Get().SSO.Issuer)
+	}
+	if s := newBrowser(t).session(); s["sso"] != nil {
+		t.Fatalf("inactive binding offered at the login: %v", s["sso"])
 	}
 	guard.AllowLoopback = true
-	if code, m := admin.api("POST", "/api/v1/sso/test", ssoCfg); code != 200 || m["end_session_endpoint"] == "" {
-		t.Fatalf("discovery test: %d %v", code, m)
-	}
-	// Groups and roles can be read before anything is saved.
+	// Groups and roles can be read before the binding is active.
 	if code, m := admin.api("POST", "/api/v1/sso/directory", ssoCfg); code != 200 || len(m["entries"].([]any)) == 0 || len(m["warnings"].([]any)) != 0 {
-		t.Fatalf("directory of unsaved settings: %d %v", code, m)
+		t.Fatalf("directory of inactive settings: %d %v", code, m)
 	}
-	if code, m := admin.api("POST", "/api/v1/sso/test", ssoCfg); code != 200 || m["directory"].(map[string]any)["groups"].(float64) < 4 {
-		t.Fatalf("test with directory: %d %v", code, m)
+	code, m = admin.api("POST", "/api/v1/sso/check", map[string]any{})
+	chk, _ := m["check"].(map[string]any)
+	if code != 200 || chk["ok"] != true || chk["client_auth"] != true {
+		t.Fatalf("check: %d %v", code, m)
 	}
-	if code, m := admin.api("PATCH", "/api/v1/settings/sso", ssoCfg); code != 200 {
-		t.Fatalf("save sso: %d %v", code, m)
+	code, m = admin.api("PATCH", "/api/v1/settings/sso", map[string]any{"enabled": true})
+	if act, _ := m["sso_activation"].(map[string]any); code != 200 || act["result"] != "active" || m["sso"].(map[string]any)["status"] != "active" {
+		t.Fatalf("activation: %d %v", code, m)
 	}
 	if _, m := admin.api("GET", "/api/v1/settings", nil); m["sso"].(map[string]any)["has_client_secret"] != true {
 		t.Fatalf("secret not stored: %v", m["sso"])
 	}
 
+	// Test sign-in: shows what a sign-in would result in, without signing
+	// in or creating an account.
+	if u := admin.login(ssoApp+"/auth/oidc/login?purpose=test", "alice"); u.Path != "/auth/done" || u.Query().Get("result") != "test" {
+		t.Fatalf("test sign-in landed at %s", u)
+	}
+	code, m = admin.api("GET", "/api/v1/sso/test", nil)
+	tr, _ := m["result"].(map[string]any)
+	if code != 200 || tr == nil || tr["role"] != "administrator" || tr["account"].(map[string]any)["action"] != "create" ||
+		!strings.Contains(strings.Join(anyStrings(tr["groups"]), ","), "/Company/IT") {
+		t.Fatalf("test result: %d %v", code, m)
+	}
+	if s := admin.session(); s["user"].(map[string]any)["username"] != "admin" {
+		t.Fatalf("test sign-in replaced the session: %v", s["user"])
+	}
+	var n int
+	db.QueryRow(`SELECT COUNT(*) FROM identity_links`).Scan(&n)
+	if n != 0 {
+		t.Fatalf("test sign-in linked accounts: %d", n)
+	}
+	// A local account with the verified e-mail address of dave is linked at
+	// his first sign-in; the emergency administrator never is.
+	code, m = admin.api("POST", "/api/v1/users", map[string]any{"username": "dsupport", "display_name": "D. Support", "role": "viewer",
+		"password": "another long password", "email": "dave@example.org"})
+	if code != 201 && code != 200 {
+		t.Fatalf("create local user: %d %v", code, m)
+	}
+	localID := m["id"].(string)
+	if code, m := admin.api("PATCH", "/api/v1/users/"+localID, map[string]any{"emergency": true}); code != 409 || m["error"].(map[string]any)["code"] != "EMERGENCY_NOT_ELIGIBLE" {
+		t.Fatalf("viewer as emergency admin: %d %v", code, m)
+	}
+
 	// Directory: groups (with subgroups) and client roles of the realm.
-	code, m := admin.api("GET", "/api/v1/sso/directory", nil)
+	code, m = admin.api("GET", "/api/v1/sso/directory", nil)
 	have := map[string]bool{}
 	for _, e := range m["entries"].([]any) {
 		x := e.(map[string]any)
@@ -235,7 +276,7 @@ func TestSingleSignOn(t *testing.T) {
 
 	// alice: IT group (viewer) and the client role backup-admin → administrator.
 	alice := newBrowser(t)
-	if u := alice.login(ssoApp+"/api/v1/auth/oidc/start?return=/jobs", "alice"); u.Path != "/jobs" {
+	if u := alice.login(ssoApp+"/auth/oidc/login?return=/jobs", "alice"); u.Path != "/jobs" {
 		t.Fatalf("alice landed at %s", u)
 	}
 	s := alice.session()
@@ -250,30 +291,33 @@ func TestSingleSignOn(t *testing.T) {
 	// dave: only the subgroup → viewer; bob: client role of his group →
 	// operator; carol: refused.
 	dave := newBrowser(t)
-	dave.login(ssoApp+"/api/v1/auth/oidc/start", "dave")
-	if r := dave.session()["user"].(map[string]any)["role"]; r != "viewer" {
-		t.Fatalf("dave: %v", r)
+	dave.login(ssoApp+"/auth/oidc/login", "dave")
+	if u := dave.session()["user"].(map[string]any); u["role"] != "viewer" || u["username"] != "dsupport" || u["sso"] != true || u["display_name"] != "Dave Support" {
+		t.Fatalf("dave (linked by e-mail): %v", u)
 	}
 	bob := newBrowser(t)
-	bob.login(ssoApp+"/api/v1/auth/oidc/start", "bob")
+	bob.login(ssoApp+"/auth/oidc/login", "bob")
 	if r := bob.session()["user"].(map[string]any)["role"]; r != "operator" {
 		t.Fatalf("bob: %v", r)
 	}
 	carol := newBrowser(t)
-	if u := carol.login(ssoApp+"/api/v1/auth/oidc/start", "carol"); u.Query().Get("sso_error") != "SSO_NO_ACCESS" {
+	if u := carol.login(ssoApp+"/auth/oidc/login", "carol"); u.Query().Get("sso_error") != "SSO_NO_ACCESS" {
 		t.Fatalf("carol: %s", u)
 	}
 	if carol.session()["authenticated"] == true {
 		t.Fatal("carol signed in")
 	}
-	var n int
-	db.QueryRow(`SELECT COUNT(*) FROM users WHERE oidc_subject IS NOT NULL`).Scan(&n)
+	db.QueryRow(`SELECT COUNT(*) FROM identity_links`).Scan(&n)
 	if n != 3 {
-		t.Fatalf("accounts created: %d", n)
+		t.Fatalf("linked accounts: %d", n)
+	}
+	db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n)
+	if n != 4 {
+		t.Fatalf("accounts: %d", n)
 	}
 
 	// Re-authentication: a fresh sign-in at the provider (prompt=login).
-	if u := alice.login(ssoApp+"/api/v1/auth/oidc/start?purpose=stepup", "alice"); u.Path != "/auth/done" || u.Query().Get("result") != "ok" {
+	if u := alice.login(ssoApp+"/auth/oidc/login?purpose=stepup", "alice"); u.Path != "/auth/done" || u.Query().Get("result") != "ok" {
 		t.Fatalf("step-up: %s", u)
 	}
 	if alice.session()["step_up_valid"] != true {
@@ -316,7 +360,7 @@ func TestSingleSignOn(t *testing.T) {
 	}
 	kcAdmin(t, kc, "PUT", "/users/"+realm.Users["alice"]+"/groups/"+realm.Groups["IT"], nil)
 	alice = newBrowser(t)
-	alice.login(ssoApp+"/api/v1/auth/oidc/start", "alice")
+	alice.login(ssoApp+"/auth/oidc/login", "alice")
 	if alice.session()["authenticated"] != true {
 		t.Fatal("alice cannot sign in again")
 	}
@@ -333,8 +377,20 @@ func TestSingleSignOn(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.Request.URL.String() != ssoApp+"/login?logged_out=1" {
+	if resp.Request.URL.String() != ssoApp+"/logged-out" {
 		t.Fatalf("after provider logout: %s", resp.Request.URL)
+	}
+
+	// Bindings migrated from earlier versions keep their registered
+	// addresses until the operator switches.
+	st.UpdateSSO(context.Background(), func(x *settings.SSO) { x.LegacyPaths = true })
+	d.SSO.ResetProvider()
+	legacy := newBrowser(t)
+	if u := legacy.login(ssoApp+"/api/v1/auth/oidc/start?return=/jobs", "alice"); u.Path != "/jobs" || legacy.session()["authenticated"] != true {
+		t.Fatalf("sign-in on the earlier addresses: %s", u)
+	}
+	if code, m := admin.api("POST", "/api/v1/sso/switch-paths", map[string]any{}); code != 200 || st.Get().SSO.LegacyPaths {
+		t.Fatalf("switch paths: %d %v", code, m)
 	}
 
 	// Local accounts keep working; SSO users cannot use the password login.
@@ -346,8 +402,22 @@ func TestSingleSignOn(t *testing.T) {
 		t.Fatalf("local admin: %d", code)
 	}
 	// A forged back-channel request is refused.
-	resp, _ = http.PostForm(ssoApp+"/api/v1/auth/oidc/backchannel-logout", url.Values{"logout_token": {"eyJhbGciOiJub25lIn0.e30."}})
-	if resp.StatusCode != 400 {
-		t.Fatalf("forged logout token: %d", resp.StatusCode)
+	for _, path := range []string{"/auth/oidc/backchannel-logout", "/api/v1/auth/oidc/backchannel-logout"} {
+		resp, _ = http.PostForm(ssoApp+path, url.Values{"logout_token": {"eyJhbGciOiJub25lIn0.e30."}})
+		if resp.StatusCode != 400 {
+			t.Fatalf("forged logout token at %s: %d", path, resp.StatusCode)
+		}
 	}
+}
+
+func anyStrings(v any) []string {
+	out := []string{}
+	if l, ok := v.([]any); ok {
+		for _, x := range l {
+			if s, ok := x.(string); ok {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
 }

@@ -52,7 +52,7 @@ func TestLoadManifests(t *testing.T) {
 			pw.Close()
 		}()
 		start := time.Now()
-		if err := r.writeManifest(ctx, filepath.Join(dir, "manifest.sqlite"), pr, &IngestResult{}); err != nil {
+		if err := r.writeManifest(ctx, filepath.Join(dir, "manifest.sqlite"), pr, &IngestResult{}, nil); err != nil {
 			t.Fatal(err)
 		}
 		return time.Since(start)

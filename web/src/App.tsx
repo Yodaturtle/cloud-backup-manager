@@ -20,6 +20,7 @@ import { DashboardPage } from "./pages/Dashboard";
 import { ForcePasswordChange } from "./pages/ForcePasswordChange";
 import { LoginPage } from "./pages/Login";
 import { AuthDonePage } from "./pages/AuthDone";
+import { LoggedOutPage } from "./pages/LoggedOut";
 import { NotFoundPage } from "./pages/NotFound";
 import { ServerDetailPage } from "./pages/ServerDetail";
 import { ServersPage } from "./pages/Servers";
@@ -35,6 +36,9 @@ function Gate() {
   if (!session) return <div className="center-screen"><Spinner label={t("common.loading")} /></div>;
   if (!session.initialized) {
     return <Routes><Route path="*" element={<SetupPage />} /></Routes>;
+  }
+  if (location.pathname === "/logged-out" && !session.authenticated) {
+    return <Routes><Route path="/logged-out" element={<LoggedOutPage />} /></Routes>;
   }
   if (location.pathname === "/auth/done") {
     return <Routes><Route path="/auth/done" element={<AuthDonePage />} /></Routes>;
@@ -53,6 +57,7 @@ function Gate() {
       <StepUpDialog />
       <Routes>
         <Route path="/login" element={<Navigate to="/" replace />} />
+        <Route path="/logged-out" element={<Navigate to="/" replace />} />
         <Route element={<Layout />}>
           <Route index element={<DashboardPage />} />
           <Route path="servers" element={<ServersPage />} />

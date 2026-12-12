@@ -131,10 +131,44 @@ func (r *Repo) Ingest(ctx context.Context, job, rp, expectRun string, pkg io.Rea
 	return r.IngestWithProgress(ctx, job, rp, expectRun, pkg, id, nil)
 }
 
-// IngestWithProgress is Ingest with a callback that receives the number of
-// payload objects processed so far (for progress bars).
-func (r *Repo) IngestWithProgress(ctx context.Context, job, rp, expectRun string, pkg io.Reader, id *age.X25519Identity, onObject func(int64)) (*IngestResult, error) {
+// Ingest steps reported through IngestProgress.Step.
+const (
+	IngestStepObjects  = "objects"
+	IngestStepManifest = "manifest"
+	IngestStepSync     = "sync"
+	IngestStepVerify   = "verify"
+)
+
+// IngestProgress receives progress of an ingest. All callbacks are optional.
+type IngestProgress struct {
+	// Objects is the number of payload objects announced by the server
+	// (0 = unknown).
+	Objects int64
+	// Step is called when a new step starts.
+	Step func(step string)
+	// Items reports processed items of the current step; total 0 = unknown.
+	Items func(done, total int64)
+}
+
+func (p *IngestProgress) step(s string) {
+	if p != nil && p.Step != nil {
+		p.Step(s)
+	}
+}
+
+func (p *IngestProgress) items(done, total int64) {
+	if p != nil && p.Items != nil {
+		p.Items(done, total)
+	}
+}
+
+// IngestWithProgress is Ingest with progress callbacks.
+func (r *Repo) IngestWithProgress(ctx context.Context, job, rp, expectRun string, pkg io.Reader, id *age.X25519Identity, prog *IngestProgress) (*IngestResult, error) {
 	started := time.Now()
+	var objectsTotal int64
+	if prog != nil {
+		objectsTotal = prog.Objects
+	}
 	var processed int64
 	pending := filepath.Join(r.JobDir(job), "restore-points", ".pending", rp)
 	os.RemoveAll(pending)
@@ -164,6 +198,8 @@ func (r *Repo) IngestWithProgress(ctx context.Context, job, rp, expectRun string
 	defer zr.Close()
 	tr := tar.NewReader(zr)
 	res := &IngestResult{}
+	prog.step(IngestStepObjects)
+	prog.items(0, objectsTotal)
 	var haveManifest, haveInfo bool
 	for {
 		if err := ctx.Err(); err != nil {
@@ -190,15 +226,14 @@ func (r *Repo) IngestWithProgress(ctx context.Context, job, rp, expectRun string
 				return nil, err
 			}
 			processed++
-			if onObject != nil {
-				onObject(processed)
-			}
+			prog.items(processed, objectsTotal)
 			if stored {
 				res.NewObjects++
 				res.NewObjectBytes += n
 			}
 		case h.Name == "manifest.jsonl" && !haveManifest:
-			if err := r.writeManifest(ctx, filepath.Join(pending, "manifest.sqlite"), tr, res); err != nil {
+			prog.step(IngestStepManifest)
+			if err := r.writeManifest(ctx, filepath.Join(pending, "manifest.sqlite"), tr, res, prog); err != nil {
 				return nil, err
 			}
 			haveManifest = true
@@ -222,11 +257,13 @@ func (r *Repo) IngestWithProgress(ctx context.Context, job, rp, expectRun string
 	// file made large runs take hours on HDD or network storage); one sync
 	// of the whole file system makes them durable before the restore point
 	// is committed below.
+	prog.step(IngestStepSync)
 	if err := syncFS(r.JobDir(job)); err != nil {
 		return nil, err
 	}
 	// Referential integrity: every referenced object must exist now.
-	if err := r.checkReferences(ctx, job, filepath.Join(pending, "manifest.sqlite")); err != nil {
+	prog.step(IngestStepVerify)
+	if err := r.checkReferences(ctx, job, filepath.Join(pending, "manifest.sqlite"), prog); err != nil {
 		return nil, err
 	}
 	res.Duration = time.Since(started)
@@ -344,7 +381,7 @@ func validEntry(e *remote.Entry) bool {
 }
 
 // writeManifest converts the JSON Lines manifest into manifest.sqlite.
-func (r *Repo) writeManifest(ctx context.Context, p string, src io.Reader, res *IngestResult) error {
+func (r *Repo) writeManifest(ctx context.Context, p string, src io.Reader, res *IngestResult, prog *IngestProgress) error {
 	db, err := openManifest(p, false)
 	if err != nil {
 		return err
@@ -405,6 +442,9 @@ func (r *Repo) writeManifest(ctx context.Context, p string, src io.Reader, res *
 			return errf(CodePackageInvalid, "manifest entry %s cannot be stored: %v", e.Path, err)
 		}
 		res.Entries++
+		if res.Entries%1000 == 0 {
+			prog.items(res.Entries, 0)
+		}
 		if e.Type == "file" {
 			res.Files++
 			res.LogicalBytes += e.Size
@@ -416,21 +456,32 @@ func (r *Repo) writeManifest(ctx context.Context, p string, src io.Reader, res *
 	return tx.Commit()
 }
 
-func (r *Repo) checkReferences(ctx context.Context, job, manifest string) error {
+func (r *Repo) checkReferences(ctx context.Context, job, manifest string, prog *IngestProgress) error {
 	db, err := openManifest(manifest, true)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
+	var total int64
+	if prog != nil {
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT content_hash) FROM entries WHERE content_hash IS NOT NULL`).Scan(&total); err != nil {
+			return err
+		}
+		prog.items(0, total)
+	}
 	rows, err := db.QueryContext(ctx, `SELECT DISTINCT content_hash FROM entries WHERE content_hash IS NOT NULL`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
+	var checked int64
 	for rows.Next() {
 		var h string
 		if err := rows.Scan(&h); err != nil {
 			return err
+		}
+		if checked++; checked%500 == 0 || checked == total {
+			prog.items(checked, total)
 		}
 		if !r.HasObject(job, h) {
 			return errf(CodeMissingObject, "object %s referenced by the manifest is missing", h[:12])

@@ -42,3 +42,33 @@ func TestTrackerItems(t *testing.T) {
 		t.Fatalf("items progress: %+v", p)
 	}
 }
+
+func TestTrackerIngestSteps(t *testing.T) {
+	tr := &tracker{}
+	tr.setPhase(StatusIngesting, 1000, false, 0)
+	tr.setStep("objects", true)
+	tr.setItems(0, 10)
+	tr.setDone(1000)
+	tr.setItems(10, 10)
+	if p := tr.snapshot(); p.Percent != 100 || p.Step != "objects" {
+		t.Fatalf("objects: %+v", p)
+	}
+	// Later steps have no byte measure: the package bytes still read while
+	// the manifest is stored must not show up.
+	tr.setStep("manifest", false)
+	tr.setDone(1200)
+	tr.setItems(5000, 0)
+	if p := tr.snapshot(); p.Percent != -1 || p.Done != 0 || p.Total != 0 || p.ItemsDone != 5000 || p.Step != "manifest" {
+		t.Fatalf("manifest: %+v", p)
+	}
+	tr.setStep("verify", false)
+	tr.setItems(25, 100)
+	if p := tr.snapshot(); p.Percent != 25 || p.Step != "verify" {
+		t.Fatalf("verify: %+v", p)
+	}
+	// A new phase clears the step.
+	tr.setPhase(StatusCommitting, 0, false, 0)
+	if p := tr.snapshot(); p.Step != "" || p.ItemsTotal != 0 {
+		t.Fatalf("next phase: %+v", p)
+	}
+}

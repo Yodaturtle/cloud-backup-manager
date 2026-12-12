@@ -44,7 +44,13 @@ def confirm_step_up(page):
     dialog.get_by_role("button", name="Bestätigen").click()
 
 
-def keycloak_login(page, user, password="Test-Pass-1"):
+def keycloak_login(page, user, password="Test-Pass-1", session=False):
+    """Signs in at Keycloak; with session=True an existing Keycloak session
+    of the browser may skip the form."""
+    if session:
+        page.wait_for_load_state()
+        if not page.url.startswith(KC):
+            return
     page.wait_for_url(re.compile(re.escape(KC)))
     if page.locator("#username").count() and page.locator("#username").is_editable():
         page.fill("#username", user)
@@ -60,12 +66,24 @@ def local_login(page):
     page.wait_for_url(BASE + "/")
 
 
-def pick(page, row, text, option):
-    """Chooses a group or role in the search field of a rule row."""
-    box = page.locator(".sso-rule").nth(row).get_by_role("combobox", name="Gruppe oder Rolle")
+def add_mapping(page, text, option, role, subgroups=None):
+    """Adds a mapping through the dialog: search, choose, permission."""
+    page.get_by_role("button", name="+ Zuordnung hinzufügen").click()
+    dlg = page.locator("dialog[open]")
+    box = dlg.get_by_role("combobox", name="Gruppe oder Rolle")
     box.click()
     box.fill(text)
     page.locator(".sso-picker-list").get_by_role("button", name=option).first.click()
+    if subgroups is not None:
+        dlg.get_by_label("Untergruppen einschließen").set_checked(subgroups)
+    dlg.get_by_label("Berechtigung").select_option(role)
+    dlg.get_by_role("button", name="Speichern").click()
+    expect(page.locator("dialog[open]")).to_have_count(0)
+
+
+def save_sso(page):
+    page.locator("#settings-sso").get_by_role("button", name="Speichern").first.click()
+    confirm_step_up(page)
 
 
 with sync_playwright() as p:
@@ -83,44 +101,55 @@ with sync_playwright() as p:
         body: JSON.stringify({language: 'de', theme: 'system'})});
     }""")
     page.goto(BASE + "/settings/sso")
-    expect(page.get_by_label("Issuer-URL")).to_be_visible()
-    expect(page.locator(".sso-urls")).to_contain_text(BASE + "/api/v1/auth/oidc/callback")
-    page.get_by_label("Anmeldung über OpenID Connect").check()
-    page.get_by_label("Issuer-URL").fill(realm["issuer"])
+    page.get_by_label("Anbieter", exact=True).select_option("keycloak")
+    page.get_by_label("Anzeigename").fill("Test-Konto")
+    page.get_by_label("Server-Adresse").fill(KC)
+    page.get_by_label("Realm", exact=True).fill("cbm-test")
     page.get_by_label("Client-ID").fill("cbm")
     page.get_by_label("Client-Secret").fill(realm["client_secret"])
-    page.get_by_label("Beschriftung der Schaltfläche").fill("Mit Test-Konto anmelden")
-    page.get_by_label("Gruppen und Rollen aus Keycloak lesen").check()
-    page.get_by_role("button", name="Verbindung prüfen").click()
-    expect(page.locator(".field-actions .alert")).to_contain_text("Gruppen und", timeout=15000)
-    expect(page.locator(".field-actions .alert")).to_contain_text("Rollen gelesen.")
+    page.get_by_label("Beim Abmelden auch beim Anbieter abmelden").check()
+    page.get_by_label("Verzeichnis auslesen").check()
+    expect(page.locator(".provider-panel")).to_contain_text(BASE + "/auth/oidc/callback")
     # Before saving: groups and roles are read with the entered values.
-    page.get_by_role("button", name="+ Berechtigung").click()
-    pick(page, 0, "backup-admin", "Client-Rolle backup-admin")
-    page.locator(".sso-rule").nth(0).locator("select").select_option("administrator")
-    page.get_by_role("button", name="Speichern").click()
-    confirm_step_up(page)
+    add_mapping(page, "backup-admin", "Client-Rolle backup-admin", "administrator")
+    # Saving is not activating: the binding is saved inactive first.
+    save_sso(page)
     expect(page.get_by_text("Gespeichert.").first).to_be_visible(timeout=10000)
+    expect(page.locator(".tag", has_text="Gespeichert, nicht aktiv")).to_be_visible()
+    page.get_by_role("button", name="Verbindung prüfen").click()
+    expect(page.get_by_text("Verbindung geprüft")).to_be_visible(timeout=15000)
+    expect(page.get_by_text("Client-Anmeldung gültig")).to_be_visible()
+    shot(page, "40-sso-check")
+
+    # Test sign-in in a new window: shows the result without signing in.
+    shot(page, "40b-before-test")
+    with page.expect_popup() as pop:
+        page.get_by_role("button", name="Anmeldung testen").click()
+    keycloak_login(pop.value, "alice")
+    result = page.get_by_role("dialog", name="Ergebnis der Testanmeldung")
+    expect(result).to_contain_text("Administrator", timeout=20000)
+    expect(result).to_contain_text("Würde als alice angelegt")
+    shot(page, "41-sso-test-result")
+    result.get_by_role("button", name="Schließen").first.click()
 
     # With the directory: groups and roles from Keycloak in one list.
-    page.reload()
-    page.get_by_role("button", name="+ Berechtigung").click()
-    pick(page, 1, "Company/IT", "Gruppe /Company/IT")
-    page.locator(".sso-rule").nth(1).get_by_label("inkl. Untergruppen").check()
-    page.get_by_role("button", name="+ Berechtigung").click()
-    box = page.locator(".sso-rule").nth(2).get_by_role("combobox", name="Gruppe oder Rolle")
-    box.click()
+    add_mapping(page, "Company/IT", "Gruppe /Company/IT", "viewer", subgroups=True)
+    page.get_by_role("button", name="+ Zuordnung hinzufügen").click()
+    dlg = page.locator("dialog[open]")
+    dlg.get_by_role("combobox", name="Gruppe oder Rolle").click()
     expect(page.locator(".sso-picker-list")).to_contain_text("Client-Rollen")
     expect(page.locator(".sso-picker-list")).to_contain_text("/Company/IT/Support")
-    shot(page, "40-sso-picker")
-    pick(page, 2, "operator", "Client-Rolle backup-operator")
-    page.locator(".sso-rule").nth(2).locator("select").select_option("operator")
-    page.get_by_role("button", name="Speichern").click()
-    confirm_step_up(page)
-    expect(page.get_by_text("Gespeichert.").first).to_be_visible(timeout=10000)
+    shot(page, "42-sso-picker")
+    dlg.get_by_role("button", name="Abbrechen").click()
+    add_mapping(page, "operator", "Client-Rolle backup-operator", "operator")
+    page.get_by_label("Anbindung aktiv").check()
+    save_sso(page)
+    expect(page.get_by_text("Anbindung aktiv.").first).to_be_visible(timeout=15000)
     page.reload()
-    expect(page.locator(".sso-rule")).to_have_count(3)
-    shot(page, "41-sso-settings")
+    expect(page.locator(".sso-rules tbody tr")).to_have_count(3)
+    expect(page.locator(".sso-rules tbody")).to_contain_text("Verknüpft")
+    expect(page.locator(".tag", has_text="Aktiv").first).to_be_visible()
+    shot(page, "43-sso-settings")
     # Short confirmation window, so the re-authentication can be tested.
     page.goto(BASE + "/settings/authentication")
     page.get_by_label("Gültigkeit der Bestätigung (Minuten)").fill("1")
@@ -130,13 +159,14 @@ with sync_playwright() as p:
 
     # Sign-in with the identity provider.
     page.get_by_role("button", name="Abmelden").click()
+    # The test sign-in left a Keycloak session in this browser.
     page.get_by_role("link", name="Mit Test-Konto anmelden").click()
-    keycloak_login(page, "alice")
+    keycloak_login(page, "alice", session=True)
     # Back where the previous session ended.
     page.wait_for_url(BASE + "/settings/authentication", timeout=15000)
     expect(page.locator("aside")).to_contain_text("Alice Admin")
     page.goto(BASE + "/")
-    shot(page, "42-sso-signed-in")
+    shot(page, "44-sso-signed-in")
 
     # Re-authentication in a popup window keeps the unsaved form.
     page.goto(BASE + "/settings/authentication")
@@ -145,7 +175,7 @@ with sync_playwright() as p:
     page.get_by_role("button", name="Speichern").click()
     dialog = page.get_by_role("dialog", name="Identität bestätigen")
     expect(dialog).to_contain_text("erneuten Anmeldung")
-    shot(page, "43-sso-step-up")
+    shot(page, "45-sso-step-up")
     with page.expect_popup() as pop:
         dialog.get_by_role("button", name="Erneut anmelden").click()
     popup = pop.value
@@ -165,26 +195,27 @@ with sync_playwright() as p:
     row.get_by_role("button", name="Bearbeiten").click()
     expect(page.locator("dialog[open]").get_by_label("Rolle")).to_be_disabled()
     page.locator("dialog[open]").get_by_role("button", name="Abbrechen").click()
-    shot(page, "44-sso-users")
+    shot(page, "46-sso-users")
 
     # Logout also ends the Keycloak session.
     page.get_by_role("button", name="Abmelden").click()
-    page.wait_for_url(BASE + "/login?logged_out=1", timeout=15000)
+    page.wait_for_url(BASE + "/logged-out", timeout=15000)
     expect(page.get_by_text("Sie wurden abgemeldet.")).to_be_visible()
+    page.get_by_role("link", name="Erneut anmelden").click()
     page.get_by_role("link", name="Mit Test-Konto anmelden").click()
     keycloak_login(page, "carol")
     page.wait_for_url(re.compile(r"/login\?sso_error=SSO_NO_ACCESS"))
     expect(page.get_by_text("Kein Zugriff")).to_be_visible()
-    shot(page, "45-sso-no-access")
+    expect(page.get_by_role("link", name="Mit Test-Konto anmelden")).to_be_visible()
+    shot(page, "47-sso-no-access")
 
     # Automatic redirect; the local sign-in stays reachable.
     ctx2 = browser.new_context(viewport={"width": 1366, "height": 900}, locale="de-DE")
     admin = ctx2.new_page()
     local_login(admin)
     admin.goto(BASE + "/settings/sso")
-    admin.get_by_label("Direkt zum Identity Provider weiterleiten").check()
-    admin.get_by_role("button", name="Speichern").click()
-    confirm_step_up(admin)
+    admin.get_by_label("Anmeldeverhalten").select_option("redirect")
+    save_sso(admin)
     expect(admin.get_by_text("Gespeichert.").first).to_be_visible(timeout=10000)
     ctx3 = browser.new_context(viewport={"width": 1366, "height": 900}, locale="de-DE")
     fresh = ctx3.new_page()

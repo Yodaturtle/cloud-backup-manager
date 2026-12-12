@@ -73,7 +73,8 @@ var Columns = map[string]map[string]string{
 	"settings": cols("configuration", "key:-", "value_json", "updated_at:-"),
 	"sso_seen": cols("directory_cache", "kind:-", "value", "last_seen_at"),
 	"users": cols("user_accounts", "id:-", "username", "display_name", "password_hash", "role", "enabled", "theme", "language",
-		"must_change_password", "created_at", "updated_at", "last_login_at", "oidc_issuer", "oidc_subject"),
+		"must_change_password", "created_at", "updated_at", "last_login_at", "oidc_issuer", "oidc_subject", "email", "emergency"),
+	"identity_links": cols("user_accounts", "provider_id:-", "subject", "user_id:-", "created_at"),
 	"web_sessions": cols("web_sessions", "id:-", "token_hash", "user_id", "csrf_token", "auth_method", "created_at", "last_seen_at",
 		"expires_at", "step_up_at", "source_ip", "user_agent", "oidc_sid", "oidc_refresh_enc", "oidc_id_token_enc", "oidc_checked_at"),
 }
@@ -318,7 +319,7 @@ func categories(t tr, live Live) []Category {
 		{ID: "user_accounts", Title: t("users.title"), Type: "accounts",
 			Persons: []string{t("persons.users")},
 			Fields: []Field{f(t("users.f.username"), "identifier"), f(t("users.f.display")), f(t("users.f.password")), f(t("users.f.role")),
-				f(t("users.f.prefs")), f(t("users.f.times")), f(t("users.f.oidc"), "identifier")},
+				f(t("users.f.prefs")), f(t("users.f.times")), f(t("users.f.email")), f(t("users.f.oidc"), "identifier")},
 			Purpose: t("users.purpose"),
 			Origin: []Term{term("admin", ""), term("self", t("users.origin.self")),
 				term("identity_provider", t("users.origin.idp"))},

@@ -74,9 +74,15 @@ function eta(sec: number, lang: string): string {
  */
 export function RunProgress({ progress, compact }: { progress: RunProgressInfo; compact?: boolean }) {
   const { t, tryT, lang } = useI18n();
-  const known = progress.percent >= 0 && progress.total > 0;
+  const known = progress.percent >= 0 && (progress.total > 0 || (progress.items_total ?? 0) > 0);
   const pct = known ? Math.round(progress.percent) : 0;
-  const phase = tryT("run.status." + progress.phase) ?? progress.phase;
+  const step = progress.step ? tryT("progress.step." + progress.step) : undefined;
+  const phase = (tryT("run.status." + progress.phase) ?? progress.phase) + (step ? " – " + step : "");
+  const itemsDone = (progress.items_done ?? 0).toLocaleString(lang);
+  const itemsKey = progress.step && progress.step !== "objects" ? "progress.items." + progress.step : "progress.items";
+  const items = progress.items_total
+    ? tryT(itemsKey, { done: itemsDone, total: progress.items_total.toLocaleString(lang) })
+    : progress.items_done ? tryT(itemsKey + "_open", { done: itemsDone }) : undefined;
   let detail = "";
   if (progress.total > 0) {
     detail = t(progress.estimated ? "progress.of_estimated" : "progress.of", { done: formatBytes(progress.done, lang), total: formatBytes(progress.total, lang) });
@@ -98,8 +104,7 @@ export function RunProgress({ progress, compact }: { progress: RunProgressInfo; 
         <span className="progress-fill" style={known ? { width: pct + "%" } : undefined} />
       </div>
       {(detail || extra) && <div className="run-progress-detail muted small">{detail}{detail && extra ? " · " : ""}{extra}</div>}
-      {progress.items_total ? <div className="run-progress-detail muted small">
-        {t("progress.items", { done: (progress.items_done ?? 0).toLocaleString(lang), total: progress.items_total.toLocaleString(lang) })}</div> : null}
+      {items && <div className="run-progress-detail muted small">{items}</div>}
       {progress.location && (
         <div className="run-progress-where small" title={progress.location.path}>
           <span className="muted">{t("progress.where")}</span>{" "}

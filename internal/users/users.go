@@ -66,12 +66,24 @@ type User struct {
 	UpdatedAt          time.Time  `json:"updated_at"`
 	LastLoginAt        *time.Time `json:"last_login_at"`
 	PasskeyCount       int        `json:"passkey_count"`
-	// OIDCIssuer and OIDCSubject link the account to an identity provider;
-	// name and role are then managed there.
-	OIDCIssuer  string `json:"-"`
+	// Email is used to link a local account at the first sign-in through
+	// the identity provider; for linked accounts it comes from there.
+	Email string `json:"email"`
+	// Emergency marks the emergency administrator: local sign-in only,
+	// never linked to an identity provider.
+	Emergency bool `json:"emergency"`
+	// OIDCSubject links the account to the identity provider (provider
+	// ProviderID); name, e-mail and role are then managed there.
 	OIDCSubject string `json:"-"`
 	SSO         bool   `json:"sso"`
 }
+
+// ProviderID identifies the configured identity provider in identity_links.
+const ProviderID = "default"
+
+// ErrLastEmergency is returned when the last emergency administrator would
+// be removed, disabled, demoted or linked.
+var ErrLastEmergency = errors.New("the emergency administrator must stay a local, enabled administrator")
 
 // Querier is satisfied by *sql.DB and *sql.Tx.
 type Querier interface {
@@ -91,14 +103,15 @@ func (s *Store) DB() *sql.DB { return s.db }
 
 const selectCols = `u.id, u.username, u.display_name, u.password_hash, u.role, u.enabled, u.theme, u.language,
 	u.must_change_password, u.created_at, u.updated_at, u.last_login_at,
-	(SELECT COUNT(*) FROM passkeys p WHERE p.user_id = u.id), COALESCE(u.oidc_issuer, ''), COALESCE(u.oidc_subject, '')`
+	(SELECT COUNT(*) FROM passkeys p WHERE p.user_id = u.id), u.email, u.emergency,
+	COALESCE((SELECT l.subject FROM identity_links l WHERE l.user_id = u.id AND l.provider_id = '` + ProviderID + `'), '')`
 
 func scan(row interface{ Scan(...any) error }) (*User, error) {
 	var u User
 	var created, updated string
 	var last sql.NullString
 	if err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.PasswordHash, &u.Role, &u.Enabled, &u.Theme,
-		&u.Language, &u.MustChangePassword, &created, &updated, &last, &u.PasskeyCount, &u.OIDCIssuer, &u.OIDCSubject); err != nil {
+		&u.Language, &u.MustChangePassword, &created, &updated, &last, &u.PasskeyCount, &u.Email, &u.Emergency, &u.OIDCSubject); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -109,18 +122,30 @@ func scan(row interface{ Scan(...any) error }) (*User, error) {
 	return &u, nil
 }
 
-// Insert creates a user using q (database or transaction).
+// Insert creates a user using q (database or transaction) and, with
+// OIDCSubject set, its link to the identity provider.
 func Insert(ctx context.Context, q Querier, u *User) error {
 	now := dbtime.Now()
 	_, err := q.ExecContext(ctx, `INSERT INTO users (id, username, display_name, password_hash, role, enabled, theme,
-		language, must_change_password, created_at, updated_at, oidc_issuer, oidc_subject) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		language, must_change_password, created_at, updated_at, email, emergency) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		u.ID, u.Username, strings.TrimSpace(u.DisplayName), u.PasswordHash, u.Role, u.Enabled, orDefault(u.Theme, "dark"),
-		u.Language, u.MustChangePassword, now, now, nullIfEmpty(u.OIDCIssuer), nullIfEmpty(u.OIDCSubject))
+		u.Language, u.MustChangePassword, now, now, strings.TrimSpace(u.Email), u.Emergency)
 	if isUniqueViolation(err) {
 		return ErrUsernameTaken
 	}
+	if err != nil || u.OIDCSubject == "" {
+		return err
+	}
+	_, err = q.ExecContext(ctx, `INSERT INTO identity_links (provider_id, subject, user_id, created_at) VALUES (?, ?, ?, ?)`,
+		ProviderID, u.OIDCSubject, u.ID, now)
+	if isUniqueViolation(err) {
+		return ErrSubjectLinked
+	}
 	return err
 }
+
+// ErrSubjectLinked means the provider subject is linked to another account.
+var ErrSubjectLinked = errors.New("the identity is already linked to another account")
 
 func nullIfEmpty(v string) any {
 	if v == "" {
@@ -130,26 +155,70 @@ func nullIfEmpty(v string) any {
 }
 
 // GetByOIDC loads the account linked to an identity provider subject.
-func (s *Store) GetByOIDC(ctx context.Context, issuer, subject string) (*User, error) {
-	return scan(s.db.QueryRowContext(ctx, `SELECT `+selectCols+` FROM users u WHERE u.oidc_issuer = ? AND u.oidc_subject = ?`, issuer, subject))
+func (s *Store) GetByOIDC(ctx context.Context, provider, subject string) (*User, error) {
+	return scan(s.db.QueryRowContext(ctx, `SELECT `+selectCols+` FROM users u JOIN identity_links l ON l.user_id = u.id
+		WHERE l.provider_id = ? AND l.subject = ?`, provider, subject))
+}
+
+// LinkCandidatesByEmail returns the local accounts (not linked, not the
+// emergency administrator) with the e-mail address (case-insensitive).
+func (s *Store) LinkCandidatesByEmail(ctx context.Context, email string) ([]*User, error) {
+	email = strings.TrimSpace(email)
+	if email == "" {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+selectCols+` FROM users u WHERE lower(u.email) = lower(?) AND u.emergency = 0
+		AND NOT EXISTS (SELECT 1 FROM identity_links l WHERE l.user_id = u.id)`, email)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*User
+	for rows.Next() {
+		u, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
 }
 
 // LinkOIDC links a local account to an identity provider subject. Its
 // password, passkeys and recovery codes are removed: the account signs in
-// only through the provider from now on.
-func (s *Store) LinkOIDC(ctx context.Context, id, issuer, subject string) error {
+// only through the provider from now on. The emergency administrator and
+// already linked accounts are never linked.
+func (s *Store) LinkOIDC(ctx context.Context, id, provider, subject string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `UPDATE users SET oidc_issuer = ?, oidc_subject = ?, password_hash = '', must_change_password = 0,
-		updated_at = ? WHERE id = ? AND oidc_subject IS NULL`, issuer, subject, dbtime.Now(), id)
+	var emergency, linked bool
+	err = tx.QueryRowContext(ctx, `SELECT emergency, EXISTS (SELECT 1 FROM identity_links l WHERE l.user_id = users.id) FROM users WHERE id = ?`, id).
+		Scan(&emergency, &linked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
+	if emergency {
+		return ErrLastEmergency
+	}
+	if linked {
+		return ErrSubjectLinked
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO identity_links (provider_id, subject, user_id, created_at) VALUES (?, ?, ?, ?)`,
+		provider, subject, id, dbtime.Now()); err != nil {
+		if isUniqueViolation(err) {
+			return ErrSubjectLinked
+		}
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE users SET password_hash = '', must_change_password = 0, updated_at = ? WHERE id = ?`,
+		dbtime.Now(), id); err != nil {
+		return err
 	}
 	for _, q := range []string{`DELETE FROM passkeys WHERE user_id = ?`, `DELETE FROM recovery_codes WHERE user_id = ?`} {
 		if _, err := tx.ExecContext(ctx, q, id); err != nil {
@@ -161,7 +230,7 @@ func (s *Store) LinkOIDC(ctx context.Context, id, issuer, subject string) error 
 
 // SyncFromProvider applies display name and role from the identity
 // provider. Demoting the last enabled administrator is refused.
-func (s *Store) SyncFromProvider(ctx context.Context, id, displayName, role string) error {
+func (s *Store) SyncFromProvider(ctx context.Context, id, displayName, email, role string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -172,8 +241,9 @@ func (s *Store) SyncFromProvider(ctx context.Context, id, displayName, role stri
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE users SET display_name = ?, role = ?, updated_at = ? WHERE id = ? AND (display_name <> ? OR role <> ?)`,
-		displayName, role, dbtime.Now(), id, displayName, role); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE users SET display_name = ?, email = ?, role = ?, updated_at = ?
+		WHERE id = ? AND (display_name <> ? OR email <> ? OR role <> ?)`,
+		displayName, email, role, dbtime.Now(), id, displayName, email, role); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -244,10 +314,14 @@ func (s *Store) Update(ctx context.Context, u *User) error {
 		if err := guardLastAdmin(ctx, tx, u.ID); err != nil {
 			return err
 		}
+		if err := guardEmergency(ctx, tx, u.ID); err != nil {
+			return err
+		}
 	}
 	res, err := tx.ExecContext(ctx, `UPDATE users SET display_name = ?, role = ?, enabled = ?, theme = ?, language = ?,
-		must_change_password = ?, updated_at = ? WHERE id = ?`,
-		strings.TrimSpace(u.DisplayName), u.Role, u.Enabled, orDefault(u.Theme, "dark"), u.Language, u.MustChangePassword, dbtime.Now(), u.ID)
+		must_change_password = ?, email = ?, updated_at = ? WHERE id = ?`,
+		strings.TrimSpace(u.DisplayName), u.Role, u.Enabled, orDefault(u.Theme, "dark"), u.Language, u.MustChangePassword,
+		strings.TrimSpace(u.Email), dbtime.Now(), u.ID)
 	if err != nil {
 		return err
 	}
@@ -256,6 +330,53 @@ func (s *Store) Update(ctx context.Context, u *User) error {
 	}
 	return tx.Commit()
 }
+
+// guardEmergency fails if userID is the emergency administrator: it must
+// stay an enabled, local administrator until another account takes over.
+func guardEmergency(ctx context.Context, q Querier, userID string) error {
+	var emergency bool
+	if err := q.QueryRowContext(ctx, `SELECT emergency FROM users WHERE id = ?`, userID).Scan(&emergency); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if emergency {
+		return ErrLastEmergency
+	}
+	return nil
+}
+
+// SetEmergency makes a local, enabled administrator the emergency
+// administrator; the flag moves from the previous one.
+func (s *Store) SetEmergency(ctx context.Context, id string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var ok bool
+	err = tx.QueryRowContext(ctx, `SELECT role = 'administrator' AND enabled = 1 AND NOT EXISTS
+		(SELECT 1 FROM identity_links l WHERE l.user_id = users.id) FROM users WHERE id = ?`, id).Scan(&ok)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrNotEligible
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE users SET emergency = (id = ?), updated_at = ? WHERE emergency = 1 OR id = ?`,
+		id, dbtime.Now(), id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ErrNotEligible: only local, enabled administrators can be the emergency
+// administrator.
+var ErrNotEligible = errors.New("only a local, enabled administrator can be the emergency administrator")
 
 // guardLastAdmin fails if userID is currently the only enabled administrator.
 func guardLastAdmin(ctx context.Context, q Querier, userID string) error {
@@ -304,6 +425,9 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 	}
 	defer tx.Rollback()
 	if err := guardLastAdmin(ctx, tx, id); err != nil {
+		return err
+	}
+	if err := guardEmergency(ctx, tx, id); err != nil {
 		return err
 	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, id)

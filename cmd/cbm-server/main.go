@@ -147,6 +147,8 @@ func run() error {
 		return fmt.Errorf("master key: %w", err)
 	}
 
+	ssoSecret := mail.ReadEnv("APP_SSO_CLIENT_SECRET")
+	settings.SSOSecretFromEnv = ssoSecret != ""
 	st, err := settings.Load(ctx, db, cfg)
 	if err != nil {
 		return fmt.Errorf("settings: %w", err)
@@ -212,6 +214,7 @@ func run() error {
 
 	ssoService := sso.New(st, box, db, log)
 	ssoService.HTTP = guard.Client(15 * time.Second)
+	ssoService.EnvSecret = ssoSecret
 
 	handler := httpapi.New(httpapi.Deps{
 		Config: cfg, DB: db, Log: log, Box: box, Settings: st, Users: userStore, Sessions: sessions,

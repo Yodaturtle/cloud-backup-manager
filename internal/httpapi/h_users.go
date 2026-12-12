@@ -17,6 +17,10 @@ func (a *API) writeUserError(w http.ResponseWriter, r *http.Request, err error) 
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "User not found.")
 	case errors.Is(err, users.ErrLastAdmin):
 		writeError(w, http.StatusConflict, "LAST_ADMIN", "The last enabled administrator cannot be removed, disabled or demoted.")
+	case errors.Is(err, users.ErrLastEmergency):
+		writeError(w, http.StatusConflict, "EMERGENCY_ADMIN", "The emergency administrator must stay a local, enabled administrator. Make another local administrator the emergency administrator first.")
+	case errors.Is(err, users.ErrNotEligible):
+		writeError(w, http.StatusConflict, "EMERGENCY_NOT_ELIGIBLE", "Only a local, enabled administrator can be the emergency administrator.")
 	case errors.Is(err, users.ErrUsernameTaken):
 		writeFieldErrors(w, map[string]string{"username": "already exists"})
 	default:
@@ -50,12 +54,17 @@ func (a *API) userCreate(w http.ResponseWriter, r *http.Request) {
 		DisplayName string `json:"display_name"`
 		Role        string `json:"role"`
 		Password    string `json:"password"`
+		Email       string `json:"email"`
 	}
 	if !decode(w, r, &body) {
 		return
 	}
 	body.Username = strings.TrimSpace(body.Username)
+	body.Email = strings.TrimSpace(body.Email)
 	fields := map[string]string{}
+	if body.Email != "" && !validEmail(body.Email) {
+		fields["email"] = "invalid e-mail address"
+	}
 	if err := users.ValidateUsername(body.Username); err != nil {
 		fields["username"] = err.Error()
 	}
@@ -81,7 +90,7 @@ func (a *API) userCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := &users.User{ID: ids.New(), Username: body.Username, DisplayName: body.DisplayName, PasswordHash: hash,
-		Role: body.Role, Enabled: true, MustChangePassword: true}
+		Role: body.Role, Enabled: true, MustChangePassword: true, Email: body.Email}
 	if err := a.users.Create(r.Context(), u); err != nil {
 		a.writeUserError(w, r, err)
 		return
@@ -103,6 +112,8 @@ func (a *API) userUpdate(w http.ResponseWriter, r *http.Request) {
 		DisplayName *string `json:"display_name"`
 		Role        *string `json:"role"`
 		Enabled     *bool   `json:"enabled"`
+		Email       *string `json:"email"`
+		Emergency   *bool   `json:"emergency"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -122,6 +133,16 @@ func (a *API) userUpdate(w http.ResponseWriter, r *http.Request) {
 		if body.Role != nil && *body.Role != u.Role {
 			fields["role"] = "managed by the identity provider"
 		}
+		if body.Email != nil && strings.TrimSpace(*body.Email) != u.Email {
+			fields["email"] = "managed by the identity provider"
+		}
+	}
+	if body.Email != nil {
+		e := strings.TrimSpace(*body.Email)
+		if e != "" && !validEmail(e) {
+			fields["email"] = "invalid e-mail address"
+		}
+		u.Email = e
 	}
 	if body.DisplayName != nil {
 		if err := users.ValidateDisplayName(*body.DisplayName); err != nil {
@@ -147,13 +168,20 @@ func (a *API) userUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "SELF_MODIFICATION", "You cannot change your own role or disable yourself.")
 		return
 	}
-	authChanged := u.Role != before.Role || u.Enabled != before.Enabled
+	makeEmergency := body.Emergency != nil && *body.Emergency && !u.Emergency
+	authChanged := u.Role != before.Role || u.Enabled != before.Enabled || makeEmergency || u.Email != before.Email
 	if authChanged && !a.requireStepUp(w, r) {
 		return
 	}
 	if err := a.users.Update(r.Context(), u); err != nil {
 		a.writeUserError(w, r, err)
 		return
+	}
+	if makeEmergency {
+		if err := a.users.SetEmergency(r.Context(), u.ID); err != nil {
+			a.writeUserError(w, r, err)
+			return
+		}
 	}
 	meta := map[string]any{"username": u.Username}
 	if u.Role != before.Role {
@@ -164,6 +192,12 @@ func (a *API) userUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	if u.DisplayName != before.DisplayName {
 		meta["display_name_changed"] = true
+	}
+	if u.Email != before.Email {
+		meta["email_changed"] = true
+	}
+	if makeEmergency {
+		meta["emergency"] = true
 	}
 	if !u.Enabled || u.Role != before.Role {
 		// Sessions carry no role snapshot, but privileged sessions must not
@@ -278,4 +312,10 @@ func (a *API) userRevokeSessions(w http.ResponseWriter, r *http.Request) {
 	a.audit.Record(r.Context(), audit.Event{Actor: actor(r), Action: "user.sessions_revoked", Category: audit.CategorySecurity,
 		EntityType: "user", EntityID: u.ID, Success: true, Metadata: map[string]any{"username": u.Username, "count": n}})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sessions_revoked": n})
+}
+
+// validEmail is a conservative syntax check for account e-mail addresses.
+func validEmail(e string) bool {
+	at := strings.LastIndexByte(e, '@')
+	return len(e) <= 254 && at > 0 && at < len(e)-3 && strings.Contains(e[at:], ".") && !strings.ContainsAny(e, " \t\r\n<>,;\"")
 }

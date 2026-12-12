@@ -58,10 +58,11 @@ and no data passes through third-party services.
 - **Accounts** – setup wizard, passkeys, passwords with recovery codes,
   roles administrator / operator / viewer, re-authentication for sensitive
   actions, sign-in throttling, optional sign-in log for fail2ban.
-- **Single sign-on** – OpenID Connect (code flow with PKCE), tested with
-  Keycloak; application roles from groups, client roles or realm roles;
-  back-channel and RP-initiated logout; local sign-in always available at
-  `/login?local=1`.
+- **Single sign-on** – OpenID Connect (code flow with PKCE) with profiles
+  for Keycloak, Microsoft Entra ID and generic providers; activation only
+  after a connection check and test sign-in; permissions from groups or
+  roles; back-, front-channel and RP-initiated logout; local emergency
+  administrator and local sign-in always available at `/login?local=1`.
 - German and English UI, light and dark theme.
 
 ## Requirements
@@ -130,6 +131,7 @@ the UI. Values from the environment lock the matching UI fields.
 | `APP_TIMEZONE` | `UTC` | Default time zone |
 | `APP_LOG_LEVEL` | `info` | `debug`, `info`, `warning`, `error` |
 | `APP_AUTH_LOG_FILE` | – | Absolute path of an optional sign-in log for fail2ban |
+| `APP_SSO_CLIENT_SECRET` | – | Client secret of the single sign-on binding (also as `…_FILE`); takes precedence over the stored one |
 | `APP_MAIL_SMTP_PASSWORD` | – | SMTP password (also as `…_FILE`) |
 | `APP_MAIL_APP_SECRET` | – | Client secret for Microsoft 365 (also as `…_FILE`) |
 | `APP_MAIL_ACCOUNT_SECRET` | – | Client secret for a connected Microsoft account (also as `…_FILE`) |

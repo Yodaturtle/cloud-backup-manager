@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"cloudbackupmanager/internal/authlog"
+	"cloudbackupmanager/internal/sso"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -47,7 +48,7 @@ func (a *API) buildSessionView(u *users.User, sess *auth.Session) sessionView {
 	v := sessionView{Initialized: s.System.Initialized, ApplicationName: s.General.ApplicationName,
 		DefaultLanguage: s.General.DefaultLanguage, PasskeysAvailable: s.General.ExternalURL != "", Version: version.Version}
 	if s.SSO.Enabled && s.General.ExternalURL != "" {
-		v.SSO = &ssoPublic{Label: s.SSO.ButtonLabel, AutoRedirect: s.SSO.AutoRedirect}
+		v.SSO = &ssoPublic{Label: s.SSO.DisplayName, AutoRedirect: s.SSO.AutoRedirect}
 	}
 	if u != nil && sess != nil {
 		v.Authenticated, v.User, v.CSRFToken = true, u, sess.CSRFToken
@@ -300,7 +301,10 @@ func (a *API) logout(w http.ResponseWriter, r *http.Request) {
 	if sess.AuthMethod == "oidc" {
 		if st, err := a.sessions.GetOIDC(r.Context(), sess.ID); err == nil {
 			ext := strings.TrimRight(a.settings.Get().General.ExternalURL, "/")
-			redirect = a.sso.EndSessionURL(r.Context(), a.sso.OpenToken(st.IDTokenEnc), ext+"/login?logged_out=1")
+			cfg := a.settings.Get().SSO
+			if cfg.ProviderLogout {
+				redirect = a.sso.EndSessionURL(r.Context(), a.sso.OpenToken(st.IDTokenEnc), sso.PathsFor(ext, cfg.LegacyPaths).LoggedOut)
+			}
 		}
 	}
 	a.sessions.Delete(r.Context(), sess.ID)
@@ -492,7 +496,7 @@ func (a *API) setup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := &users.User{ID: ids.New(), Username: body.Username, DisplayName: body.DisplayName, PasswordHash: hash,
-		Role: users.RoleAdministrator, Enabled: true, Theme: "dark", Language: body.Language}
+		Role: users.RoleAdministrator, Enabled: true, Theme: "dark", Language: body.Language, Emergency: true}
 	if err := users.Insert(r.Context(), tx, u); err != nil {
 		a.internalError(w, r, err)
 		return
