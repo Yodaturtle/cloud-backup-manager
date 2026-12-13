@@ -307,7 +307,7 @@ function MailLogDialog({ open, onClose }: { open: boolean; onClose: () => void }
     if (e.trigger === "mail.check" || e.trigger === "mail.test") return t(`mail.kind.${e.kind}`);
     const event = e.trigger.startsWith("notification.") ? e.trigger.slice("notification.".length) : "";
     if (event) return `${t("mail.trigger.notification")}: ${tryT("notify.event." + event) ?? event}`;
-    return e.trigger || t(`mail.kind.${e.kind}`);
+    return tryT("mail.trigger." + e.trigger) ?? (e.trigger || t(`mail.kind.${e.kind}`));
   };
   const transportLabel = (x: string) => {
     const [base, route] = x.split("/");

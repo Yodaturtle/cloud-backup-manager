@@ -6,7 +6,9 @@ import (
 	"strconv"
 	"time"
 
+	"cloudbackupmanager/internal/audit"
 	"cloudbackupmanager/internal/engine"
+	"cloudbackupmanager/internal/reportmail"
 )
 
 // reportList lists backup reports; filters: job_id, status, since, until
@@ -58,4 +60,30 @@ func (a *API) reportGet(w http.ResponseWriter, r *http.Request) {
 		links["job"] = true
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"report": rep, "links": links})
+}
+
+// reportMailTest sends the summary of the latest period to the configured
+// recipients now.
+func (a *API) reportMailTest(w http.ResponseWriter, r *http.Request) {
+	var body struct{}
+	if !decode(w, r, &body) {
+		return
+	}
+	if a.reportMail == nil {
+		writeError(w, http.StatusConflict, "MAIL_NOT_CONFIGURED", "Report mails are not available.")
+		return
+	}
+	from, to := a.reportMail.LastPeriod()
+	err := a.reportMail.SendSummary(r.Context(), from, to, currentUser(r).Username)
+	if errors.Is(err, reportmail.ErrNoRecipients) {
+		writeFieldErrors(w, map[string]string{"recipients": "add at least one recipient"})
+		return
+	}
+	if err != nil {
+		writeErrorDetail(w, http.StatusBadGateway, "MAIL_FAILED", "The report could not be sent.", map[string]any{"detail": err.Error()})
+		return
+	}
+	a.audit.Record(r.Context(), audit.Event{Actor: actor(r), Action: "report.mail_test", Category: audit.CategoryConfiguration,
+		EntityType: "settings", EntityID: "report_mail", Success: true})
+	writeJSON(w, http.StatusOK, map[string]any{"from": from, "to": to})
 }

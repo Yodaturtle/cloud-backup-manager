@@ -36,6 +36,7 @@ var Columns = map[string]map[string]string{
 		"hashing_mode:-", "compression_mode:-", "bandwidth_limit_bps:-", "next_run_at:-", "health:-", "created_at:-", "updated_at:-",
 		"sla_hours:-", "health_reason", "consistency_json", "last_test_restore_at:-", "artifacts_json", "resource_priority:-",
 		"last_full_verify_at:-", "follow_stacks_json"),
+	"report_mail_state": cols("", "kind", "last_at"),
 	"backup_reports": cols("backup_reports", "id:-", "run_id:-", "job_id:-", "job_name", "server_id:-", "server_name", "status:-", "trigger",
 		"requested_by", "started_at", "finished_at", "duration_seconds:-", "transfer_type:-", "logical_bytes:-", "transferred_bytes:-",
 		"new_object_bytes:-", "file_count:-", "changed_file_count:-", "warning_count:-", "error_code:-", "message", "restore_point_id:-",
@@ -235,7 +236,7 @@ func categories(t tr, live Live) []Category {
 	}
 	// Mail delivery: shown as soon as a delivery method is set up.
 	notifState := "disabled"
-	if s.Notifications.Enabled {
+	if s.Notifications.Enabled || s.ReportMail.PerRun != "off" || s.ReportMail.Summary != "off" {
 		notifState = "active"
 	}
 	mailState := "disabled"

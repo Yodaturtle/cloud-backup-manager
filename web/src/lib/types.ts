@@ -294,6 +294,7 @@ export interface Settings {
   };
   retention?: RetentionSettings;
   notifications?: NotificationSettings;
+  report_mail?: ReportMailSettings;
   mail?: MailSettings;
   sso?: SsoSettings;
   system?: { initialized: boolean; recovery_confirmed: boolean; recovery_confirmed_at?: string };
@@ -934,4 +935,14 @@ export interface BackupReport {
   restore_point_id: string;
   created_at: string;
   data?: { run: Run | null; sources: { type: string; path: string; critical: boolean; origin?: string }[]; stacks: string[] };
+}
+
+/** Backup reports by e-mail. */
+export interface ReportMailSettings {
+  recipients: string[];
+  per_run: "off" | "problems" | "all";
+  summary: "off" | "daily" | "weekly";
+  weekday: number;
+  hour: number;
+  jobs: string[];
 }

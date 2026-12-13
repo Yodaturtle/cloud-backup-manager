@@ -52,7 +52,8 @@ and no data passes through third-party services.
   tar.zst, tar.gz or zip.
 - **Operations** – e-mail notifications through SMTP, Microsoft 365 or a
   connected Microsoft account (simulation mode, mail log, persistent queue),
-  backup reports per run with their own retention (HTML export), update of
+  backup reports per run with their own retention (HTML export, e-mail after
+  runs and as daily or weekly summary), update of
   all remote helpers at once, audit log, job health with SLA, recovery bundle and recovery guide per
   job, master key rotation, privacy report of all stored data with
   configurable retention periods.

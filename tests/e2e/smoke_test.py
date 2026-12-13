@@ -401,6 +401,28 @@ with sync_playwright() as p:
     confirm_step_up(page)
     expect(page.get_by_text("Gespeichert.").first).to_be_visible(timeout=10000)
     shot(page, "30-notifications")
+    # Backup reports by e-mail: the test report is sent after a confirmation.
+    page.locator(".settings-layout [role=tablist]").get_by_role("tab", name="Berichtsversand").click() \
+        if page.locator(".settings-layout [role=tablist]").get_by_role("tab", name="Berichtsversand").is_visible() else page.goto(BASE + "/settings/report_mail")
+    expect(page.get_by_label("Nach jedem Lauf")).to_be_visible()
+    page.get_by_label("Empfänger").fill("reports@example.org\nlead@example.org")
+    page.get_by_label("Nach jedem Lauf").select_option("problems")
+    page.get_by_label("Zusammenfassung").select_option("weekly")
+    page.get_by_label("Wochentag").select_option("5")
+    page.locator(".form-toolbar").get_by_role("button", name="Speichern").click()
+    confirm_step_up(page)
+    expect(page.get_by_text("Gespeichert.").first).to_be_visible(timeout=10000)
+    shot(page, "30d-report-mail")
+    before = len(mails["data"])
+    toolbar_action(page, "Testbericht senden …")
+    page.get_by_role("dialog", name="Testbericht senden …").get_by_role("button", name="Senden").click()
+    expect(page.get_by_text(re.compile("übergeben"))).to_be_visible(timeout=20000)
+    for _ in range(100):
+        if len(mails["data"]) >= before + 2:
+            break
+        time.sleep(0.2)
+    sent = mails["data"][before:]
+    assert len(sent) == 2 and all(("Backup-Bericht" in m or "Backup report" in m) and "text/html" in m for m in sent), sent
     page.goto(BASE + "/settings/system")
     with page.expect_download() as dl:
         page.get_by_role("button", name="Recovery-Bundle herunterladen").click()

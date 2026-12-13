@@ -54,6 +54,8 @@ type Message struct {
 	To      []string
 	Subject string
 	Body    string // plain text
+	// HTML is an optional alternative of the body.
+	HTML string
 }
 
 // Context describes who or what caused a message.
@@ -178,6 +180,7 @@ type payload struct {
 	To        []string `json:"to"`
 	Subject   string   `json:"subject"`
 	Body      string   `json:"body"`
+	HTML      string   `json:"html,omitempty"`
 	MessageID string   `json:"message_id"`
 }
 
@@ -206,7 +209,7 @@ func (s *Service) Send(ctx context.Context, m Message, mc Context) error {
 	cfg := s.settings.Get().Mail
 	var firstErr error
 	for _, to := range m.To {
-		p := payload{To: []string{to}, Subject: m.Subject, Body: m.Body, MessageID: messageID(cfg.FromAddress)}
+		p := payload{To: []string{to}, Subject: m.Subject, Body: m.Body, HTML: m.HTML, MessageID: messageID(cfg.FromAddress)}
 		status := StatusQueued
 		switch {
 		case cfg.Mode == "off":

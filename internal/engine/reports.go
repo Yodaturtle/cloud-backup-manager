@@ -60,14 +60,27 @@ type ReportSource struct {
 // maxReportEvents limits the timeline stored with a report.
 const maxReportEvents = 2000
 
-// WriteReport stores the report of a finished run (once per run).
+// WriteReport stores the report of a finished run (once per run) and passes
+// it to OnReport.
 func (e *Engine) WriteReport(ctx context.Context, runID string) error {
-	r, err := e.store.Get(ctx, runID)
-	if err != nil {
+	id, err := e.writeReport(ctx, runID)
+	if err != nil || id == "" || e.OnReport == nil {
 		return err
 	}
+	if rep, err := e.store.Report(ctx, id); err == nil {
+		e.OnReport(ctx, rep)
+	}
+	return nil
+}
+
+// writeReport stores the report; it returns the ID of a new report.
+func (e *Engine) writeReport(ctx context.Context, runID string) (string, error) {
+	r, err := e.store.Get(ctx, runID)
+	if err != nil {
+		return "", err
+	}
 	if !Terminal(r.Status) || r.FinishedAt == nil {
-		return nil
+		return "", nil
 	}
 	data := &ReportData{Run: r, Sources: []ReportSource{}, Stacks: []string{}}
 	if len(r.Events) > maxReportEvents {
@@ -88,7 +101,7 @@ func (e *Engine) WriteReport(ctx context.Context, runID string) error {
 	}
 	raw, err := json.Marshal(data)
 	if err != nil {
-		return err
+		return "", err
 	}
 	var started any
 	dur := 0.0
@@ -96,14 +109,21 @@ func (e *Engine) WriteReport(ctx context.Context, runID string) error {
 		started = dbtime.Format(*r.StartedAt)
 		dur = r.FinishedAt.Sub(*r.StartedAt).Seconds()
 	}
-	_, err = e.store.db.ExecContext(ctx, `INSERT INTO backup_reports (id, run_id, job_id, job_name, server_id, server_name, status, trigger,
+	id := ids.New()
+	res, err := e.store.db.ExecContext(ctx, `INSERT INTO backup_reports (id, run_id, job_id, job_name, server_id, server_name, status, trigger,
 		requested_by, started_at, finished_at, duration_seconds, transfer_type, logical_bytes, transferred_bytes, new_object_bytes, file_count,
 		changed_file_count, warning_count, error_code, message, restore_point_id, data_json, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(run_id) DO NOTHING`,
-		ids.New(), r.ID, r.JobID, r.JobName, r.ServerID, r.ServerName, r.Status, r.Trigger, r.RequestedBy, started, dbtime.Format(*r.FinishedAt),
+		id, r.ID, r.JobID, r.JobName, r.ServerID, r.ServerName, r.Status, r.Trigger, r.RequestedBy, started, dbtime.Format(*r.FinishedAt),
 		dur, r.TransferType, r.LogicalBytes, r.TransferredBytes, r.NewObjectBytes, r.FileCount, r.ChangedFiles, r.WarningCount, r.ErrorCode,
 		r.Message, r.RestorePointID, string(raw), dbtime.Now())
-	return err
+	if err != nil {
+		return "", err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return "", nil
+	}
+	return id, nil
 }
 
 // backfillReports writes the reports of finished runs that have none
@@ -127,7 +147,8 @@ func (e *Engine) backfillReports(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := e.WriteReport(ctx, id); err != nil && !errors.Is(err, ErrNotFound) {
+		// Reports of past runs are not mailed.
+		if _, err := e.writeReport(ctx, id); err != nil && !errors.Is(err, ErrNotFound) {
 			e.log.Warn("backup report not written", "run", id, "error", err)
 		}
 	}

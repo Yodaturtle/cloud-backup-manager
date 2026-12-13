@@ -35,6 +35,7 @@ import (
 	"cloudbackupmanager/internal/privsession"
 	"cloudbackupmanager/internal/repo"
 	"cloudbackupmanager/internal/repokeys"
+	"cloudbackupmanager/internal/reportmail"
 	"cloudbackupmanager/internal/rotate"
 	"cloudbackupmanager/internal/servers"
 	"cloudbackupmanager/internal/settings"
@@ -217,11 +218,13 @@ func run() error {
 	ssoService.HTTP = guard.Client(15 * time.Second)
 	ssoService.EnvSecret = ssoSecret
 	identityService := identity.New(st, userStore, sessions, priv, rec, ssoService, log)
+	reportMail := reportmail.New(st, db, eng.Store(), jobStore, mailer, log)
+	eng.OnReport = reportMail.OnReport
 
 	handler := httpapi.New(httpapi.Deps{
 		Config: cfg, DB: db, Log: log, Box: box, Settings: st, Users: userStore, Sessions: sessions,
 		Throttle: throttle, Recovery: auth.NewRecoveryCodes(db, box), Passkeys: passkeys, Audit: rec,
-		Servers: srvService, Priv: priv, Engine: eng, Jobs: jobStore, Docker: dockerStore, Notifier: notifier, Keys: keyStore, SSO: ssoService, Identity: identityService, AuthLog: authLog, Retention: sweeper, Mail: mailer, SchemaVersion: schema, Started: time.Now(), UI: webui.Handler(),
+		Servers: srvService, Priv: priv, Engine: eng, Jobs: jobStore, Docker: dockerStore, Notifier: notifier, Keys: keyStore, SSO: ssoService, Identity: identityService, ReportMail: reportMail, AuthLog: authLog, Retention: sweeper, Mail: mailer, SchemaVersion: schema, Started: time.Now(), UI: webui.Handler(),
 	})
 
 	srv := &http.Server{
@@ -242,6 +245,7 @@ func run() error {
 	eng.StartScheduler(ctx)
 	go monitorServers(ctx, log, srvService)
 	identityService.Start(ctx)
+	reportMail.Start(ctx)
 
 	rec.Record(ctx, audit.Event{Action: "system.started", Category: audit.CategorySystem, EntityType: "system",
 		Success: true, Metadata: map[string]any{"version": version.Version, "schema_version": schema}})

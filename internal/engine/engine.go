@@ -70,6 +70,9 @@ type Engine struct {
 	encrypting  map[string]bool
 	lastGC      map[string]time.Time
 	wg          sync.WaitGroup
+	// OnReport receives the report of every run that ends (not of reports
+	// written later for past runs).
+	OnReport func(ctx context.Context, r *Report)
 }
 
 type activeRun struct {

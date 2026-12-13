@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState, type ReactNode } from "react";
+import { useRef, useCallback, useEffect, useId, useState, type ReactNode } from "react";
 import { Link, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { useToast } from "../components/Toast";
 import { Alert, Button, Checkbox, Dialog, Facts, Field, PageHeader, SaveToolbar, Select, Skeleton, Spinner } from "../components/ui";
@@ -15,9 +15,10 @@ import { useMedia } from "../lib/media";
 import type { MessageKey } from "../locales/de";
 import { PrivacyReportView } from "../components/PrivacyReport";
 import { MailSection } from "./MailSettings";
+import { RecipientsField, ReportMailSection } from "./ReportMailSettings";
 import { SsoSection } from "./SsoSettings";
 
-export type Section = "general" | "authentication" | "security" | "storage" | "retention" | "notifications" | "mail" | "sso";
+export type Section = "general" | "authentication" | "security" | "storage" | "retention" | "notifications" | "report_mail" | "mail" | "sso";
 
 /**
  * Generic editor for one settings section. Fields are laid out as rows
@@ -36,7 +37,15 @@ export function SectionForm<T extends Record<string, unknown>>({ section, initia
   const [busy, setBusy] = useState(false);
   // Each section has its own form instance (key = section), so switching
   // sections never renders one section's fields with another's values.
-  useEffect(() => setValue(initial), [initial]);
+  // New saved values replace the form; the first render already has them
+  // (input made right after mounting is kept).
+  const shown = useRef(initial);
+  useEffect(() => {
+    if (shown.current !== initial) {
+      shown.current = initial;
+      setValue(initial);
+    }
+  }, [initial]);
   const dirty = JSON.stringify(value) !== JSON.stringify(initial);
   const set = <K extends keyof T>(k: K, val: T[K]) => setValue((v) => ({ ...v, [k]: val }));
   const save = async () => {
@@ -176,7 +185,7 @@ export function SettingsPage() {
   if (error) return <Alert kind="error">{error}</Alert>;
   if (!settings) return <Skeleton />;
   const locked = new Set(settings.locked ?? []);
-  const tabs = ["general", "authentication", "sso", "users", "security", "storage", "retention", "mail", "notifications", "privacy", "system"] as const;
+  const tabs = ["general", "authentication", "sso", "users", "security", "storage", "retention", "mail", "notifications", "report_mail", "privacy", "system"] as const;
 
   return (
     <>
@@ -303,8 +312,8 @@ export function SettingsPage() {
               {(v, set, f) => (
                 <>
                   <Checkbox label={t("notify.enabled")} checked={v.enabled} onChange={(x) => set("enabled", x)} />
-                  <Field label={t("notify.recipients")} multiline rows={3} value={v.recipients.join("\n")} error={f.recipients} hint={t("notify.recipients_hint")}
-                    onChange={(e) => set("recipients", (e.target as unknown as HTMLTextAreaElement).value.split("\n").map((x) => x.trim()).filter(Boolean))} />
+                  <RecipientsField label={t("notify.recipients")} value={v.recipients} onChange={(x) => set("recipients", x)} error={f.recipients}
+                    hint={t("notify.recipients_hint")} />
                   <fieldset className="checklist">
                     <legend>{t("notify.events")}</legend>
                     {v.available_events.map((ev) => (
@@ -318,6 +327,7 @@ export function SettingsPage() {
             </SectionForm>
             <NotificationHistory />
           </>)} />
+        <Route path="report_mail" element={settings.report_mail && <ReportMailSection initial={settings.report_mail} onSaved={onSaved} />} />
         <Route path="sso" element={settings.sso && <SsoSection initial={settings.sso} onSaved={onSaved} />} />
         <Route path="system" element={<SystemSection lang={lang} />} />
       </Routes>

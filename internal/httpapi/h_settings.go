@@ -24,7 +24,7 @@ func (a *API) settingsGetWith(w http.ResponseWriter, r *http.Request, extra map[
 	out := map[string]any{
 		"general": s.General, "authentication": s.Authentication, "security": s.Security,
 		"storage": s.Storage, "retention": s.Retention, "system": s.System, "locked": a.settings.Locked(),
-		"notifications": notificationView(s.Notifications), "mail": a.mailView(s.Mail), "sso": a.ssoView(s.SSO),
+		"notifications": notificationView(s.Notifications), "report_mail": s.ReportMail, "mail": a.mailView(s.Mail), "sso": a.ssoView(s.SSO),
 	}
 	for k, v := range extra {
 		out[k] = v
@@ -70,7 +70,7 @@ func (a *API) settingsUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	prevSSO := a.settings.Get().SSO
-	if section == "authentication" || section == "security" || section == "notifications" || section == "sso" || section == "retention" || section == "mail" {
+	if section == "authentication" || section == "security" || section == "notifications" || section == "report_mail" || section == "sso" || section == "retention" || section == "mail" {
 		if !a.requireStepUp(w, r) {
 			return
 		}
@@ -91,7 +91,7 @@ func (a *API) settingsUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(changed) > 0 {
 		category := audit.CategoryConfiguration
-		if section == "authentication" || section == "security" || section == "notifications" || section == "sso" || section == "retention" || section == "mail" {
+		if section == "authentication" || section == "security" || section == "notifications" || section == "report_mail" || section == "sso" || section == "retention" || section == "mail" {
 			category = audit.CategorySecurity
 		}
 		a.audit.Record(r.Context(), audit.Event{Actor: actor(r), Action: "settings.updated", Category: category,

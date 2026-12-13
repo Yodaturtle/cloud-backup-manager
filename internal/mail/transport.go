@@ -40,6 +40,9 @@ func build(cfg settings.Mail, p payload) (*gomail.Msg, error) {
 	}
 	m.Subject(p.Subject)
 	m.SetBodyString(gomail.TypeTextPlain, p.Body)
+	if p.HTML != "" {
+		m.AddAlternativeString(gomail.TypeTextHTML, p.HTML)
+	}
 	m.SetGenHeader(gomail.Header("Auto-Submitted"), "auto-generated")
 	m.SetGenHeader(gomail.HeaderXAutoResponseSuppress, "All")
 	if p.MessageID != "" {

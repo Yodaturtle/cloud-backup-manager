@@ -111,6 +111,7 @@ type All struct {
 	Storage        Storage        `json:"storage"`
 	Retention      Retention      `json:"retention"`
 	Notifications  Notifications  `json:"notifications"`
+	ReportMail     ReportMail     `json:"report_mail"`
 	Mail           Mail           `json:"mail"`
 	SSO            SSO            `json:"sso"`
 	System         System         `json:"system"`
@@ -267,6 +268,22 @@ type SSORule struct {
 
 // Notifications configures alerts: who receives them and for which
 // events. Delivery is configured in the mail section.
+// ReportMail sends backup reports by e-mail: after runs and as a periodic
+// summary.
+type ReportMail struct {
+	Recipients []string `json:"recipients"`
+	// PerRun: off, problems (warnings, failures), all.
+	PerRun string `json:"per_run"`
+	// Summary: off, daily, weekly.
+	Summary string `json:"summary"`
+	// Weekday of the weekly summary: 1 = Monday … 7 = Sunday.
+	Weekday int `json:"weekday"`
+	// Hour of the summary in the default time zone (0–23).
+	Hour int `json:"hour"`
+	// Jobs limits the mails to these jobs; empty means all jobs.
+	Jobs []string `json:"jobs"`
+}
+
 type Notifications struct {
 	Enabled      bool            `json:"enabled"`
 	Recipients   []string        `json:"recipients"`
@@ -360,6 +377,7 @@ func Defaults(defaultTimezone string) All {
 			VerifyIntervalDays: 30},
 		Retention: Retention{ReportDays: 730, AuditDays: 365, RunHistoryDays: 90, RestoreHistoryDays: 90, NotificationDays: 90,
 			DeletedPointDays: 90, DirectoryCacheDays: 90, ApplicationLogDays: 90, MailLogDays: 90, ExportHours: 24},
+		ReportMail:    ReportMail{Recipients: []string{}, PerRun: "off", Summary: "off", Weekday: 1, Hour: 7, Jobs: []string{}},
 		Notifications: Notifications{Recipients: []string{}, Events: defaultEvents(), SendRecovery: true},
 		Mail: Mail{Mode: "off", Transport: "smtp", SMTPPort: 587, SMTPEncryption: "starttls", AccountType: "organizations",
 			AccountRoute: "graph", AccountSMTPHost: "smtp.office365.com"},
@@ -487,6 +505,8 @@ func Load(ctx context.Context, db *sql.DB, cfg config.Config) (*Service, error) 
 			if json.Unmarshal([]byte(value), &legacy) == nil && legacy.ExportTTLHours > 0 && !haveRetention {
 				cur.Retention.ExportHours = legacy.ExportTTLHours
 			}
+		case "report_mail":
+			target = &cur.ReportMail
 		case "notifications":
 			target = &cur.Notifications
 			// Before the mail module, the delivery settings were part of
@@ -520,6 +540,12 @@ func Load(ctx context.Context, db *sql.DB, cfg config.Config) (*Service, error) 
 	cur.Notifications.Events = events
 	if cur.Notifications.Recipients == nil {
 		cur.Notifications.Recipients = []string{}
+	}
+	if cur.ReportMail.Recipients == nil {
+		cur.ReportMail.Recipients = []string{}
+	}
+	if cur.ReportMail.Jobs == nil {
+		cur.ReportMail.Jobs = []string{}
 	}
 	if !haveMail && legacyMail != nil {
 		cur.Mail = *legacyMail
@@ -593,6 +619,8 @@ func (s *Service) UpdateSection(ctx context.Context, section string, raw json.Ra
 		before, target = next.Retention, &next.Retention
 	case "notifications":
 		before, target = next.Notifications, &next.Notifications
+	case "report_mail":
+		before, target = next.ReportMail, &next.ReportMail
 	case "mail":
 		before, target = next.Mail, &next.Mail
 	case "sso":
@@ -621,6 +649,8 @@ func (s *Service) UpdateSection(ctx context.Context, section string, raw json.Ra
 		after = next.Retention
 	case "notifications":
 		after = next.Notifications
+	case "report_mail":
+		after = next.ReportMail
 	case "mail":
 		after = next.Mail
 	case "sso":
@@ -812,6 +842,36 @@ func validate(section string, a *All, cfg config.Config) error {
 			rng(name, v, 0, 3650)
 		}
 		rng("export_hours", x.ExportHours, 0, 24*365)
+	case "report_mail":
+		x := &a.ReportMail
+		if x.Recipients == nil {
+			x.Recipients = []string{}
+		}
+		if x.Jobs == nil {
+			x.Jobs = []string{}
+		}
+		if x.PerRun != "off" && x.PerRun != "problems" && x.PerRun != "all" {
+			f["per_run"] = "off, problems or all"
+		}
+		if x.Summary != "off" && x.Summary != "daily" && x.Summary != "weekly" {
+			f["summary"] = "off, daily or weekly"
+		}
+		rng("weekday", x.Weekday, 1, 7)
+		rng("hour", x.Hour, 0, 23)
+		if (x.PerRun != "off" || x.Summary != "off") && len(x.Recipients) == 0 {
+			f["recipients"] = "add at least one recipient"
+		}
+		if len(x.Recipients) > 20 {
+			f["recipients"] = "at most 20 recipients"
+		}
+		for _, r := range x.Recipients {
+			if !validMail(r) {
+				f["recipients"] = "invalid e-mail address: " + r
+			}
+		}
+		if len(x.Jobs) > 500 {
+			f["jobs"] = "at most 500 jobs"
+		}
 	case "notifications":
 		x := &a.Notifications
 		if x.Enabled && len(x.Recipients) == 0 {

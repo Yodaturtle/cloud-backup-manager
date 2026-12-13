@@ -59,9 +59,14 @@ export function ReportsPage() {
   const [period, setPeriod] = useState("30");
   const [result, setResult] = useState("");
   const [q, setQ] = useState("");
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpenState] = useState<string | null>(params.get("report"));
   const job = params.get("job") ?? "";
   const setJob = (v: string) => setParams(v ? { job: v } : {}, { replace: true });
+  // A report linked from a mail opens directly (?report=<id>).
+  const setOpen = (id: string | null) => {
+    setOpenState(id);
+    if (!id && params.get("report")) setParams(job ? { job } : {}, { replace: true });
+  };
   type Key = "finished_at" | "job_name" | "server_name" | "result" | "duration_seconds" | "transferred_bytes" | "warning_count";
   const [sort, setSort] = useState<{ key: Key; desc: boolean }>({ key: "finished_at", desc: true });
 

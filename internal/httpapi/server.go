@@ -24,6 +24,7 @@ import (
 	"cloudbackupmanager/internal/notify"
 	"cloudbackupmanager/internal/privsession"
 	"cloudbackupmanager/internal/repokeys"
+	"cloudbackupmanager/internal/reportmail"
 	"cloudbackupmanager/internal/servers"
 	"cloudbackupmanager/internal/settings"
 	"cloudbackupmanager/internal/sso"
@@ -52,6 +53,7 @@ type Deps struct {
 	Keys          *repokeys.Store
 	SSO           *sso.Service
 	Identity      *identity.Service
+	ReportMail    *reportmail.Service
 	AuthLog       *authlog.Logger
 	Retention     *retention.Sweeper
 	Mail          *mail.Service
@@ -62,32 +64,33 @@ type Deps struct {
 
 // API holds handler state.
 type API struct {
-	cfg      config.Config
-	db       *sql.DB
-	log      *slog.Logger
-	box      *cryptobox.Box
-	settings *settings.Service
-	users    *users.Store
-	sessions *auth.SessionStore
-	throttle *auth.Throttle
-	recovery *auth.RecoveryCodes
-	passkeys *auth.Passkeys
-	audit    *audit.Recorder
-	servers  *servers.Service
-	priv     *privsession.Store
-	engine   *engine.Engine
-	jobs     *jobs.Store
-	docker   *docker.Store
-	notifier *notify.Notifier
-	keys     *repokeys.Store
-	sso      *sso.Service
-	identity *identity.Service
-	authLog  *authlog.Logger
-	sweeper  *retention.Sweeper
-	mail     *mail.Service
-	schema   int
-	started  time.Time
-	ops      serverOps
+	cfg        config.Config
+	db         *sql.DB
+	log        *slog.Logger
+	box        *cryptobox.Box
+	settings   *settings.Service
+	users      *users.Store
+	sessions   *auth.SessionStore
+	throttle   *auth.Throttle
+	recovery   *auth.RecoveryCodes
+	passkeys   *auth.Passkeys
+	audit      *audit.Recorder
+	servers    *servers.Service
+	priv       *privsession.Store
+	engine     *engine.Engine
+	jobs       *jobs.Store
+	docker     *docker.Store
+	notifier   *notify.Notifier
+	keys       *repokeys.Store
+	sso        *sso.Service
+	identity   *identity.Service
+	reportMail *reportmail.Service
+	authLog    *authlog.Logger
+	sweeper    *retention.Sweeper
+	mail       *mail.Service
+	schema     int
+	started    time.Time
+	ops        serverOps
 }
 
 // RepositoryDir returns the repository root below the data directory.
@@ -101,6 +104,7 @@ func New(d Deps) http.Handler {
 	if a.sso == nil {
 		a.sso = sso.New(d.Settings, d.Box, d.DB, d.Log)
 	}
+	a.reportMail = d.ReportMail
 	a.identity = d.Identity
 	if a.identity == nil {
 		a.identity = identity.New(d.Settings, d.Users, d.Sessions, d.Priv, d.Audit, a.sso, d.Log)
@@ -209,6 +213,7 @@ func New(d Deps) http.Handler {
 	api.Handle("GET /api/v1/runs/{id}", a.authed(viewer, a.runGet))
 	api.Handle("GET /api/v1/reports", a.authed(viewer, a.reportList))
 	api.Handle("GET /api/v1/reports/{id}", a.authed(viewer, a.reportGet))
+	api.Handle("POST /api/v1/reports/mail-test", a.authed(admin, a.reportMailTest))
 	api.Handle("POST /api/v1/runs/{id}/cancel", a.authed(operator, a.runCancel))
 	api.Handle("PATCH /api/v1/restore-points/{id}", a.authed(admin, a.restorePointUpdate))
 	api.Handle("GET /api/v1/restore-points", a.authed(viewer, a.pointList))
