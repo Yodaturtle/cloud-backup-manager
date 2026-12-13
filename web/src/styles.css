@@ -1129,3 +1129,8 @@ label.docker-row { cursor: pointer; }
 .report-links { display: flex; gap: 1rem; font-size: 0.9rem; }
 .report-sources li { padding: 0.15rem 0; }
 .bulk-priv { margin-top: 1rem; }
+.stack-list .stack-item { padding: 0.35rem 0; border-bottom: 1px solid var(--line); }
+.stack-list .stack-item:last-child { border-bottom: 0; }
+.stack-list .stack-item > label { display: flex; align-items: center; gap: 0.5rem; }
+.stack-parts { margin: 0.25rem 0 0 1.7rem; }
+.stack-parts li { padding: 0.1rem 0; }

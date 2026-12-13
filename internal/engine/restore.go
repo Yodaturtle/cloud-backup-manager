@@ -38,8 +38,10 @@ const (
 // RestoreRequest is the input of the restore wizard.
 type RestoreRequest struct {
 	RestorePointID string   `json:"restore_point_id"`
-	Scope          string   `json:"scope"` // job, sources, paths
+	Scope          string   `json:"scope"` // job, sources, paths, stacks
 	Paths          []string `json:"paths"`
+	// Stacks are the compose projects of scope "stacks".
+	Stacks         []string `json:"stacks"`
 	TargetServerID string   `json:"target_server_id"`
 	PathMode       string   `json:"path_mode"` // original, alternate
 	AlternateRoot  string   `json:"alternate_root"`
@@ -128,6 +130,7 @@ func (e *Engine) restorePlan(ctx context.Context, req *RestoreRequest) (*Restore
 		req.TargetServerID = j.ServerID
 	}
 	var prefixes []string
+	var stacks []PointStack
 	switch req.Scope {
 	case "job":
 	case "sources", "paths":
@@ -140,8 +143,30 @@ func (e *Engine) restorePlan(ctx context.Context, req *RestoreRequest) (*Restore
 			}
 		}
 		prefixes = req.Paths
+	case "stacks":
+		if len(req.Stacks) == 0 {
+			f["stacks"] = "select at least one compose project"
+			break
+		}
+		sel, err := e.StackSelection(ctx, rp.ID, req.Stacks)
+		if err != nil {
+			var fe jobs.FieldErrors
+			if errors.As(err, &fe) {
+				for k, v := range fe {
+					f[k] = v
+				}
+				break
+			}
+			return nil, nil, nil, remote.RestoreOptions{}, err
+		}
+		stacks = sel
+		for _, st := range sel {
+			for _, it := range st.Parts {
+				prefixes = append(prefixes, it.Path)
+			}
+		}
 	default:
-		f["scope"] = "must be job, sources or paths"
+		f["scope"] = "must be job, sources, paths or stacks"
 	}
 	opts := remote.RestoreOptions{Conflict: req.Conflict, Mirror: req.Mirror, CleanupAfter: req.cleanupAfter}
 	if opts.Conflict == "" {
@@ -188,7 +213,12 @@ func (e *Engine) restorePlan(ctx context.Context, req *RestoreRequest) (*Restore
 		}
 	}
 	sameServer := req.TargetServerID == j.ServerID
-	if req.StopContainers && sameServer && opts.AlternateRoot == "" {
+	if req.StopContainers && sameServer && opts.AlternateRoot == "" && req.Scope == "stacks" {
+		// A whole stack is restored: only its project is stopped.
+		for _, st := range stacks {
+			opts.StopProjects = append(opts.StopProjects, st.Project)
+		}
+	} else if req.StopContainers && sameServer && opts.AlternateRoot == "" {
 		for _, r := range jobs.StackRules(j.Consistency) {
 			switch r.Mode {
 			case "stop_containers":
@@ -198,7 +228,14 @@ func (e *Engine) restorePlan(ctx context.Context, req *RestoreRequest) (*Restore
 			}
 		}
 	}
-	if opts.AlternateRoot == "" && req.StartCompose {
+	if opts.AlternateRoot == "" && req.StartCompose && req.Scope == "stacks" {
+		for _, st := range stacks {
+			c := remote.ComposeStart{Project: st.Project, WorkingDir: st.WorkingDir, Files: st.ComposeFiles}
+			if len(c.Files) > 0 && c.WorkingDir != "" {
+				opts.StartCompose = append(opts.StartCompose, c)
+			}
+		}
+	} else if opts.AlternateRoot == "" && req.StartCompose {
 		// Compose projects whose files are part of the selection.
 		byProject := map[string]*remote.ComposeStart{}
 		var order []string
@@ -220,6 +257,13 @@ func (e *Engine) restorePlan(ctx context.Context, req *RestoreRequest) (*Restore
 		}
 	}
 	if opts.AlternateRoot == "" {
+		for _, st := range stacks {
+			for _, it := range st.Parts {
+				if it.Role == "volume" && it.Volume != "" && remote.ValidContainerName(it.Volume) {
+					opts.Volumes = append(opts.Volumes, remote.RestoreVolume{Name: it.Volume, Mountpoint: it.Path})
+				}
+			}
+		}
 		for _, s := range j.Sources {
 			if s.Origin != nil && s.Origin.Role == "volume" && s.Origin.Volume != "" && remote.ValidContainerName(s.Origin.Volume) && selectedPath(s.Path, prefixes) {
 				opts.Volumes = append(opts.Volumes, remote.RestoreVolume{Name: s.Origin.Volume, Mountpoint: s.Path})
@@ -244,6 +288,16 @@ func (e *Engine) restorePlan(ctx context.Context, req *RestoreRequest) (*Restore
 			}
 		}
 	}
+	// Each volume once.
+	vols := opts.Volumes[:0]
+	seenVol := map[string]bool{}
+	for _, v := range opts.Volumes {
+		if !seenVol[v.Name] {
+			seenVol[v.Name] = true
+			vols = append(vols, v)
+		}
+	}
+	opts.Volumes = vols
 	if srv, err := e.servers.Store().Get(ctx, req.TargetServerID); err != nil {
 		f["target_server_id"] = "unknown server"
 	} else if srv.SetupState != servers.SetupReady {

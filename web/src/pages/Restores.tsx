@@ -159,11 +159,13 @@ export function RestoresPage() {
       ))}
       {tab === "exports" && (exports.length === 0 ? <EmptyState title={t("export.empty")}>{t("export.empty_text")}</EmptyState> : (
         <section className="panel panel-flush"><div className="table-wrap"><table className="table">
-          <thead><tr><th>{t("points.job")}</th><th>{t("points.created")}</th><th>{t("export.format")}</th><th>{t("points.size")}</th><th>{t("export.expires")}</th><th /></tr></thead>
+          <thead><tr><th>{t("points.job")}</th><th>{t("points.created")}</th><th>{t("export.content")}</th><th>{t("export.format")}</th><th>{t("points.size")}</th><th>{t("export.expires")}</th><th /></tr></thead>
           <tbody>{exports.map((x) => (
             <tr key={x.id}>
               <td><Link to={`/restore-points/${x.restore_point_id}`}>{x.job_name}</Link></td>
               <td className="muted">{formatDateTime(x.restore_point_created_at, lang)}</td>
+              <td className="muted" title={(x.paths ?? []).join("\n")}>{(x.paths ?? []).length ? t("export.content_paths", { n: x.paths.length }) : t("export.content_all")}
+                {x.status === "ready" && ` · ${t("export.files", { n: x.files.toLocaleString(lang) })}`}</td>
               <td className="muted">{x.format}</td>
               <td className="muted">{x.status === "ready" ? formatBytes(x.size_bytes, lang) : t(`export.status.${x.status}`)}</td>
               <td className="muted">{x.expires_at ? formatDateTime(x.expires_at, lang) : t("retention.permanent")}</td>

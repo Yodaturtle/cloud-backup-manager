@@ -223,6 +223,7 @@ func New(d Deps) http.Handler {
 	api.Handle("GET /api/v1/restore-points/{id}/entries", a.authed(viewer, a.pointEntries))
 	api.Handle("GET /api/v1/restore-points/{id}/compare", a.authed(viewer, a.pointCompare))
 	api.Handle("GET /api/v1/restore-points/{id}/files", a.authed(viewer, a.pointFiles))
+	api.Handle("GET /api/v1/restore-points/{id}/stacks", a.authed(viewer, a.pointStacks))
 	api.Handle("GET /api/v1/restore-points/{id}/stored-files", a.authed(viewer, a.pointStoredFiles))
 	api.Handle("POST /api/v1/restore-points/{id}/verify", a.authed(operator, a.pointVerify))
 	api.Handle("GET /api/v1/repository/summary", a.authed(viewer, a.repositorySummary))

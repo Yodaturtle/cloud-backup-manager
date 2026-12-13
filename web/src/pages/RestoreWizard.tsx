@@ -8,7 +8,7 @@ import { rulesOf } from "../components/Consistency";
 import { errorMessage, fieldErrors } from "../lib/errors";
 import { formatBytes, formatDateTime } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import type { Job, ManifestEntry, ManifestListing, RestoreInfo, RestorePointInfo, RestorePreview, RestoreRequest, Server } from "../lib/types";
+import type { PointStack, Job, ManifestEntry, ManifestListing, RestoreInfo, RestorePointInfo, RestorePreview, RestoreRequest, Server } from "../lib/types";
 
 const steps = ["point", "scope", "target", "preview"] as const;
 type Step = (typeof steps)[number];
@@ -72,11 +72,15 @@ export function RestoreWizardPage() {
   const [servers, setServers] = useState<Server[]>([]);
   const [step, setStep] = useState<Step>("point");
   const [req, setReq] = useState<RestoreRequest>({
-    restore_point_id: params.get("point") ?? "", scope: "job", paths: [], target_server_id: "", path_mode: "original",
+    restore_point_id: params.get("point") ?? "", scope: "job", paths: [], stacks: [], target_server_id: "", path_mode: "original",
     alternate_root: "/var/tmp/cbm-restore", conflict: "overwrite", mirror: false, verify: "auto", verify_before: true,
     safety_backup: true, stop_containers: true, start_compose: true, confirm: false,
   });
   const [preview, setPreview] = useState<RestorePreview | null>(null);
+  const [stacks, setStacks] = useState<PointStack[]>([]);
+  // Destination: restore to a server or provide a download archive.
+  const [dest, setDest] = useState<"server" | "download">(params.get("download") === "1" ? "download" : "server");
+  const [format, setFormat] = useState("zip");
   const [confirmMirror, setConfirmMirror] = useState(false);
   const [error, setError] = useState("");
   const [fields, setFields] = useState<Record<string, string>>({});
@@ -87,6 +91,7 @@ export function RestoreWizardPage() {
     api.get<{ restore_point: RestorePointInfo }>(`/api/v1/restore-points/${req.restore_point_id}`).then((r) => {
       setRp(r.restore_point);
       setReq((q) => ({ ...q, target_server_id: q.target_server_id || r.restore_point.server_id, verify_before: r.restore_point.verification_status !== "verified" }));
+      api.get<{ items: PointStack[] }>(`/api/v1/restore-points/${r.restore_point.id}/stacks`).then((x) => setStacks(x.items)).catch(() => setStacks([]));
       return api.get<Job>(`/api/v1/jobs/${r.restore_point.job_id}`).then(setJob);
     }).catch((e) => setError(errorMessage(e, t, tryT)));
     loadServers().catch(() => undefined);
@@ -99,13 +104,17 @@ export function RestoreWizardPage() {
   const idx = steps.indexOf(step);
   const sameServer = req.target_server_id === job.server_id;
   const original = req.path_mode === "original";
-  const canStop = sameServer && original && rulesOf(job.consistency).some((r) => r.mode !== "live");
-  const hasCompose = job.sources.some((s) => s.origin?.role === "compose_file");
+  const stackScope = req.scope === "stacks";
+  const chosenStacks = stacks.filter((x) => req.stacks.includes(x.project));
+  const canStop = sameServer && original && (stackScope ? chosenStacks.length > 0 : rulesOf(job.consistency).some((r) => r.mode !== "live"));
+  const hasCompose = stackScope ? chosenStacks.some((x) => x.compose_files.length > 0) : job.sources.some((s) => s.origin?.role === "compose_file");
+  // Paths of the selection (empty: the whole restore point).
+  const selection = req.scope === "job" ? [] : stackScope ? [...new Set(chosenStacks.flatMap((x) => x.parts.map((p) => p.path)))] : req.paths;
   const body = { ...req, safety_backup: req.safety_backup && sameServer && original, stop_containers: req.stop_containers && canStop,
     start_compose: req.start_compose && original && hasCompose };
 
   const next = () => {
-    if (step === "scope" && req.scope !== "job" && req.paths.length === 0) {
+    if (step === "scope" && (stackScope ? req.stacks.length === 0 : req.scope !== "job" && req.paths.length === 0)) {
       setFields({ paths: t("restore.select_something") });
       return;
     }
@@ -117,6 +126,19 @@ export function RestoreWizardPage() {
     setError("");
     try {
       setPreview(await api.post<RestorePreview>("/api/v1/restores/preview", body));
+    } catch (e) {
+      setError(errorMessage(e, t, tryT));
+      setFields(fieldErrors(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const createDownload = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      await api.post(`/api/v1/restore-points/${rp.id}/exports`, { format, paths: selection });
+      navigate("/restores?tab=exports");
     } catch (e) {
       setError(errorMessage(e, t, tryT));
       setFields(fieldErrors(e));
@@ -173,8 +195,8 @@ export function RestoreWizardPage() {
           <>
             <fieldset className="radio-list">
               <legend>{t("restore.scope")}</legend>
-              {(["job", "sources", "paths"] as const).map((s) => (
-                <label key={s}><input type="radio" name="scope" checked={req.scope === s} onChange={() => setReq({ ...req, scope: s, paths: [] })} />
+              {(["job", "sources", "paths", ...(stacks.length > 0 ? ["stacks"] as const : [])] as const).map((s) => (
+                <label key={s}><input type="radio" name="scope" checked={req.scope === s} onChange={() => setReq({ ...req, scope: s, paths: [], stacks: [] })} />
                   {t(`restore.scope.${s}`)}</label>
               ))}
             </fieldset>
@@ -187,11 +209,38 @@ export function RestoreWizardPage() {
               </fieldset>
             )}
             {req.scope === "paths" && <EntryPicker rp={rp} selected={req.paths} onChange={(p) => set("paths", p)} />}
+            {stackScope && (
+              <fieldset className="checklist stack-list">
+                {stacks.map((x) => (
+                  <div key={x.project} className="stack-item">
+                    <label><input type="checkbox" checked={req.stacks.includes(x.project)} onChange={(e) =>
+                      set("stacks", e.target.checked ? [...req.stacks, x.project] : req.stacks.filter((p) => p !== x.project))} />
+                      <strong>{x.project}</strong>{x.followed && <span className="tag">{t("restore.stack_followed")}</span>}
+                      <span className="muted small"> · {t("restore.stack_parts", { n: x.parts.length })}</span></label>
+                    <details className="stack-parts">
+                      <summary className="small">{t("restore.stack_show_parts")}</summary>
+                      <ul className="plain small">
+                        {x.parts.map((p) => <li key={p.path}><span className="tag">{tryT("restore.stack_role." + p.role) ?? p.role}</span> <code>{p.path}</code></li>)}
+                      </ul>
+                    </details>
+                  </div>
+                ))}
+              </fieldset>
+            )}
             {fields.paths && <p className="field-error">{fields.paths}</p>}
           </>
         )}
         {step === "target" && (
           <>
+            <fieldset className="radio-list">
+              <legend>{t("restore.destination")}</legend>
+              <label><input type="radio" name="dest" checked={dest === "server"} onChange={() => setDest("server")} />{t("restore.dest.server")}</label>
+              <label><input type="radio" name="dest" checked={dest === "download"} onChange={() => setDest("download")} />{t("restore.dest.download")}</label>
+            </fieldset>
+            {dest === "download" ? (
+              <Select label={t("export.format")} value={format} onChange={setFormat}
+                options={["zip", "tar.gz", "tar.zst"].map((f) => ({ value: f, label: f.toUpperCase() }))} hint={t("restore.download_hint")} />
+            ) : (<>
             <Select label={t("restore.target")} value={req.target_server_id} onChange={(v) => set("target_server_id", v)}
               options={servers.filter((s) => s.setup_state === "ready").map((s) => ({ value: s.id, label: s.name + (s.id === job.server_id ? ` (${t("restore.original_server")})` : "") }))} />
             {!sameServer && <Alert kind="warning">{t("restore.other_server")}</Alert>}
@@ -210,9 +259,18 @@ export function RestoreWizardPage() {
             {original && hasCompose && <Checkbox label={t("restore.start_compose")} checked={req.start_compose} onChange={(v) => set("start_compose", v)} hint={t("restore.start_compose_hint")} />}
             <Select label={t("restore.verify")} value={req.verify} onChange={(v) => set("verify", v as RestoreRequest["verify"])}
               options={(["auto", "full", "sample", "none"] as const).map((c) => ({ value: c, label: t(`restore.verify.${c}`) }))} />
+            </>)}
           </>
         )}
-        {step === "preview" && (
+        {step === "preview" && dest === "download" && (
+          <Facts items={[
+            [t("restore.destination"), t("restore.dest.download")],
+            [t("export.format"), format.toUpperCase()],
+            [t("restore.scope"), stackScope ? chosenStacks.map((x) => x.project).join(", ") : t(`restore.scope.${req.scope}`)],
+            ...(selection.length > 0 ? [[t("restore.download_paths"), String(selection.length)] as [string, string]] : []),
+          ]} />
+        )}
+        {step === "preview" && dest === "server" && (
           <>
             {target && !target.privileged_session && (
               <div className="panel-inset">
@@ -249,7 +307,9 @@ export function RestoreWizardPage() {
         <div className="form-actions">
           {idx === 0 ? <Link className="btn btn-secondary" to={`/restore-points/${rp.id}`}>{t("common.cancel")}</Link>
             : <Button onClick={() => { setStep(steps[idx - 1]!); setPreview(null); }} disabled={busy}>{t("common.back")}</Button>}
-          {step === "preview"
+          {step === "preview" && dest === "download"
+            ? <Button variant="primary" busy={busy} onClick={() => void createDownload()}>{t("restore.create_download")}</Button>
+            : step === "preview"
             ? <Button variant={original ? "danger" : "primary"} busy={busy} disabled={!ready} onClick={start}>{t("restore.start")}</Button>
             : <Button variant="primary" onClick={next}>{t("common.next")}</Button>}
         </div>

@@ -651,8 +651,9 @@ export const terminalRunStatus = ["completed", "failed", "canceled", "interrupte
 
 export interface RestoreRequest {
   restore_point_id: string;
-  scope: "job" | "sources" | "paths";
+  scope: "job" | "sources" | "paths" | "stacks";
   paths: string[];
+  stacks: string[];
   target_server_id: string;
   path_mode: "original" | "alternate";
   alternate_root: string;
@@ -945,4 +946,13 @@ export interface ReportMailSettings {
   weekday: number;
   hour: number;
   jobs: string[];
+}
+
+/** Compose project contained in a restore point. */
+export interface PointStack {
+  project: string;
+  working_dir: string;
+  followed: boolean;
+  compose_files: string[];
+  parts: { role: string; path: string; volume?: string; service?: string }[];
 }

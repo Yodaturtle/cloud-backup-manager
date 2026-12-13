@@ -604,6 +604,38 @@ with sync_playwright() as p:
         page.get_by_role("tab", name=re.compile("^Quellen")).click()
         expect(page.locator(".src-group", has_text="webapp")).to_contain_text("Folgt Änderungen")
         shot(page, "25b-followed-stack")
+        # Restore a whole compose stack as a download (ZIP with the
+        # original structure).
+        ids = page.evaluate("""async () => {
+          const jobs = (await (await fetch('/api/v1/jobs')).json()).items;
+          const job = jobs.find((j) => j.name === 'Webapp');
+          const pts = (await (await fetch('/api/v1/restore-points?job_id=' + job.id)).json()).items;
+          return [job.id, pts[0].id];
+        }""")
+        page.goto(BASE + "/restore/new?point=" + ids[1])
+        page.get_by_role("button", name="Weiter").click()
+        page.get_by_label("Compose-Stacks").check()
+        page.locator(".stack-item", has_text="webapp").get_by_role("checkbox").check()
+        page.locator(".stack-item", has_text="webapp").locator("summary").click()
+        expect(page.locator(".stack-item", has_text="webapp")).to_contain_text("compose.yml")
+        shot(page, "25c-restore-stack")
+        page.get_by_role("button", name="Weiter").click()
+        page.get_by_label("Als Download bereitstellen").check()
+        page.get_by_role("button", name="Weiter").click()
+        page.get_by_role("button", name="Download erstellen").click()
+        confirm_step_up(page)
+        page.wait_for_url(re.compile(r"/restores\?tab=exports"), timeout=15000)
+        row = page.locator("tbody tr", has_text="ausgewählte Pfade").first
+        expect(row.get_by_role("link", name="Herunterladen")).to_be_visible(timeout=60000)
+        shot(page, "25d-stack-download")
+        with page.expect_download() as dl:
+            row.get_by_role("link", name="Herunterladen").click()
+        import zipfile
+        zpath = os.path.join(SHOTS, "stack.zip")
+        dl.value.save_as(zpath)
+        names = zipfile.ZipFile(zpath).namelist()
+        assert "rootfs/srv/fixture/stacks/webapp/compose.yml" in names, names[:20]
+        page.goto(BASE + "/jobs/" + ids[0])
         # Opening the editor reads the Docker state anew (a scan younger
         # than a minute is kept), no "Rescan" needed.
         time.sleep(max(0, 62 - (time.time() - docker_scanned)))

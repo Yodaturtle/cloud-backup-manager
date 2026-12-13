@@ -46,10 +46,11 @@ and no data passes through third-party services.
   transport, content-addressed storage with one complete manifest per
   restore point, optional encryption at rest per job, retention with
   pinning, verification on demand and periodically.
-- **Restore** – whole job, sources or single files, to the original or
-  another server, original paths or an alternate root, preview on the
-  target, conflict policies, test restore with automatic cleanup, export as
-  tar.zst, tar.gz or zip.
+- **Restore** – whole job, sources, single files or whole compose stacks,
+  to the original or another server, original paths or an alternate root,
+  preview on the target, conflict policies, test restore with automatic
+  cleanup; any selection also as a download (zip, tar.gz, tar.zst) with the
+  original structure.
 - **Operations** – e-mail notifications through SMTP, Microsoft 365 or a
   connected Microsoft account (simulation mode, mail log, persistent queue),
   backup reports per run with their own retention (HTML export, e-mail after

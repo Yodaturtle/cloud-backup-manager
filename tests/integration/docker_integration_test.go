@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"archive/zip"
 	"context"
 	"fmt"
 	"io"
@@ -226,6 +227,79 @@ func TestDockerBackup(t *testing.T) {
 	if j, _ = js.Get(ctx, saved.Job.ID); j.HealthReason == engine.ReasonDockerDrift {
 		t.Errorf("followed stack still reported as drift: %+v", docker.DetectDrift(j, scan))
 	}
+	// Whole stacks of a restore point: compose file, volume and the bind
+	// mount added by the followed stack; the restore stops and starts
+	// only this project.
+	all, err := eng.PointStacks(ctx, rps[0].ID)
+	var stacks []engine.PointStack
+	for _, st := range all {
+		if st.Project == "webapp" {
+			stacks = append(stacks, st)
+		}
+	}
+	if err != nil || len(stacks) != 1 || stacks[0].WorkingDir != "/srv/fixture/stacks/webapp" || !stacks[0].Followed ||
+		strings.Join(stacks[0].ComposeFiles, ",") != "/srv/fixture/stacks/webapp/compose.yml,/srv/fixture/stacks/webapp/compose.override.yml" {
+		t.Fatalf("point stacks: %+v %v", all, err)
+	}
+	roles := map[string]bool{}
+	for _, it := range stacks[0].Parts {
+		roles[it.Role] = true
+		if strings.Contains(it.Path, "php.ini") {
+			roles["php.ini"] = true
+		}
+	}
+	if !roles["compose_file"] || !roles["volume"] || !roles["php.ini"] {
+		t.Fatalf("stack parts: %+v", stacks[0].Parts)
+	}
+	os.WriteFile(filepath.Join(state, "calls.log"), nil, 0o644)
+	res, err = eng.StartRestore(ctx, actor, engine.RestoreRequest{RestorePointID: rps[0].ID, Scope: "stacks", Stacks: []string{"webapp"},
+		PathMode: "original", Conflict: "overwrite", StopContainers: true, StartCompose: true, Confirm: true}, "restore")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := waitRestore(t, eng, res.ID); d.Status != engine.RestoreCompleted {
+		t.Fatalf("stack restore: %+v", d)
+	}
+	calls, _ = os.ReadFile(filepath.Join(state, "calls.log"))
+	if !strings.Contains(string(calls), "label=com.docker.compose.project=webapp") ||
+		!strings.Contains(string(calls), "compose -p webapp --project-directory /srv/fixture/stacks/webapp -f /srv/fixture/stacks/webapp/compose.yml -f /srv/fixture/stacks/webapp/compose.override.yml up -d") ||
+		strings.Contains(string(calls), "label=com.docker.compose.project=queue") {
+		t.Errorf("stack restore calls:\n%s", calls)
+	}
+	if _, err := eng.StartRestore(ctx, actor, engine.RestoreRequest{RestorePointID: rps[0].ID, Scope: "stacks", Stacks: []string{"nope"},
+		PathMode: "original", Confirm: true}, "restore"); err == nil {
+		t.Error("unknown stack accepted")
+	}
+	// The same stack as a download: a ZIP with the original structure.
+	var paths []string
+	for _, it := range stacks[0].Parts {
+		paths = append(paths, it.Path)
+	}
+	x, err := eng.CreateExport(ctx, actor, rps[0].ID, "zip", paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		if x, _ = eng.GetExport(ctx, x.ID); x.Status != "running" {
+			break
+		}
+	}
+	if x.Status != "ready" {
+		t.Fatalf("stack export: %+v", x)
+	}
+	zr, err := zip.OpenReader(eng.ExportFile(x))
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]bool{}
+	for _, f := range zr.File {
+		names[f.Name] = true
+	}
+	zr.Close()
+	if !names["rootfs/srv/fixture/stacks/webapp/compose.yml"] {
+		t.Errorf("zip layout: %v", names)
+	}
+
 	// After the successful run the added part is no longer reported as new.
 	known := eng.Store().LastStackParts(ctx, saved.Job.ID)
 	for _, d := range docker.DetectDrift(j, scan) {

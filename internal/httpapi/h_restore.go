@@ -184,3 +184,14 @@ func (a *API) exportDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
+
+// pointStacks lists the compose projects of a restore point with their
+// paths (restore or download of whole stacks).
+func (a *API) pointStacks(w http.ResponseWriter, r *http.Request) {
+	list, err := a.engine.PointStacks(r.Context(), r.PathValue("id"))
+	if err != nil {
+		a.writeJobError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": list})
+}
