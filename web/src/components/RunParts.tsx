@@ -1,7 +1,7 @@
 import { useI18n } from "../lib/i18n";
 import { Link } from "react-router-dom";
 import { formatBytes, formatDateTime } from "../lib/format";
-import { terminalRunStatus, type RunProgressInfo } from "../lib/types";
+import { terminalRunStatus, type RunEvent, type RunProgressInfo } from "../lib/types";
 import { StatusBadge } from "./ui";
 
 /** Badge for a run status; active states show the current phase. */
@@ -114,4 +114,23 @@ export function RunProgress({ progress, compact }: { progress: RunProgressInfo; 
       )}
     </div>
   );
+}
+
+/**
+ * Text of a timeline entry: entries are stored with a code and parameters;
+ * byte values are formatted locally, unknown codes fall back to the English
+ * message.
+ */
+export function useEventText(): (e: RunEvent) => string {
+  const { tryT, lang } = useI18n();
+  return (e: RunEvent): string => {
+    const params: Record<string, string | number> = {};
+    for (const [k, v] of Object.entries(e.params ?? {})) {
+      params[k] = k === "bytes" ? formatBytes(Number(v), lang) : k === "seconds" ? Number(v).toFixed(1)
+        : k === "trigger" ? tryT("runs.trigger." + v) ?? String(v) : k === "at" ? formatDateTime(String(v), lang)
+        : k === "code" ? tryT("error." + v) ?? String(v) : typeof v === "number" ? v.toLocaleString(lang) : v as string;
+    }
+    const text = tryT("runevent." + e.code);
+    return text ? text.replace(/\{(\w+)\}/g, (_, k: string) => String(params[k] ?? "")) : e.message;
+  };
 }

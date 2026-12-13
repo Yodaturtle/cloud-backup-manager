@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { Link, useParams } from "react-router-dom";
-import { duration, RunProgress, RunResult } from "../components/RunParts";
+import { duration, RunProgress, RunResult, useEventText } from "../components/RunParts";
 import { useToast } from "../components/Toast";
 import { Alert, Button, Facts, PageHeader, Skeleton, Term } from "../components/ui";
 import { api } from "../lib/api";
@@ -8,7 +8,7 @@ import { errorMessage } from "../lib/errors";
 import { formatBytes, formatDateTime } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useUser } from "../lib/session";
-import { terminalRunStatus, type Run, type RunEvent } from "../lib/types";
+import { terminalRunStatus, type Run } from "../lib/types";
 
 const phases = ["queued", "connecting", "starting_remote_job", "scanning", "ready_for_download", "downloading", "verifying", "ingesting", "committing", "retention", "completed"];
 
@@ -17,6 +17,7 @@ export function RunDetailPage() {
   const { t, tryT, lang } = useI18n();
   const { isOperator } = useUser();
   const toast = useToast();
+  const eventText = useEventText();
   const [run, setRun] = useState<Run | null>(null);
   const [error, setError] = useState("");
   const load = useCallback(() => {
@@ -42,18 +43,6 @@ export function RunDetailPage() {
     }
   };
   const current = phases.indexOf(run.phase);
-  // Timeline entries are stored with a code and parameters; byte values are
-  // formatted locally, unknown codes fall back to the English message.
-  const eventText = (e: RunEvent): string => {
-    const params: Record<string, string | number> = {};
-    for (const [k, v] of Object.entries(e.params ?? {})) {
-      params[k] = k === "bytes" ? formatBytes(Number(v), lang) : k === "seconds" ? Number(v).toFixed(1)
-        : k === "trigger" ? tryT("runs.trigger." + v) ?? String(v) : k === "at" ? formatDateTime(String(v), lang)
-        : k === "code" ? tryT("error." + v) ?? String(v) : typeof v === "number" ? v.toLocaleString(lang) : v;
-    }
-    const text = tryT("runevent." + e.code);
-    return text ? text.replace(/\{(\w+)\}/g, (_, k: string) => String(params[k] ?? "")) : e.message;
-  };
   return (
     <>
       <PageHeader title={t("runs.title", { job: run.job_name })}

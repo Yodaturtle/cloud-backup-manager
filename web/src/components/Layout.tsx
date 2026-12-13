@@ -115,7 +115,7 @@ export function Layout() {
   };
 
   const roleLabel = user ? tryT("role." + user.role) ?? user.role : "";
-  const backupArea = /^\/(jobs|runs|restore-points|restores|restore)(\/|$)/.test(location.pathname);
+  const backupArea = /^\/(jobs|runs|restore-points|restores|restore|reports)(\/|$)/.test(location.pathname);
 
   return (
     <div className="shell">

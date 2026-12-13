@@ -23,6 +23,7 @@ import (
 const (
 	Audit          = "audit"
 	RunHistory     = "run_history"
+	Reports        = "reports"
 	RestoreHistory = "restore_history"
 	Notifications  = "notifications"
 	DeletedPoints  = "deleted_points"
@@ -121,6 +122,7 @@ func (s *Sweeper) Run(ctx context.Context, now time.Time, actor audit.Actor) Res
 		AND id <> (SELECT r2.id FROM backup_runs r2 WHERE r2.job_id = backup_runs.job_id ORDER BY r2.created_at DESC LIMIT 1)
 		AND id <> COALESCE((SELECT r3.id FROM backup_runs r3 WHERE r3.job_id = backup_runs.job_id AND r3.status = 'completed'
 			ORDER BY r3.created_at DESC LIMIT 1), '')`)
+	exec(Reports, r.ReportDays, `DELETE FROM backup_reports WHERE finished_at < ?`)
 	exec(RestoreHistory, r.RestoreHistoryDays,
 		`DELETE FROM restores WHERE finished_at IS NOT NULL AND finished_at < ? AND status IN `+restoreTerminal,
 		`DELETE FROM exports WHERE status = 'expired' AND created_at < ?`)

@@ -1125,3 +1125,7 @@ label.docker-row { cursor: pointer; }
 .table-toolbar .field { margin: 0; min-width: 14rem; }
 .grow { flex: 1 1 auto; }
 .form-toolbar-status:empty { min-width: 0; }
+.report-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 0.75rem; }
+.report-links { display: flex; gap: 1rem; font-size: 0.9rem; }
+.report-sources li { padding: 0.15rem 0; }
+.bulk-priv { margin-top: 1rem; }

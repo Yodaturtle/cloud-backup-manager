@@ -163,6 +163,12 @@ var textsDE = map[string]string{
 	"servers.deletion":      "Löschen durch Administratoren; Zugangsdaten und Jobs werden mit dem Server entfernt.",
 	"servers.access.others": "Operatoren und Betrachter (ohne Zugangsdaten)",
 
+	"reports.title":     "Backup-Berichte",
+	"reports.f.sources": "Quellen des Jobs zum Zeitpunkt des Laufs (Pfade, Docker-Stacks)",
+	"reports.purpose":   "Langfristiger Nachweis der Sicherungen, unabhängig von Wiederherstellungspunkten.",
+	"reports.origin":    "Kopie des Laufs bei dessen Ende",
+	"reports.deletion":  "Tägliche Bereinigung nach Frist; bleiben beim Löschen von Lauf, Wiederherstellungspunkt oder Job erhalten.",
+	"item.reports":      "Backup-Berichte",
 	"runs.title":        "Sicherungsläufe und Laufprotokolle",
 	"runs.f.trigger":    "Auslöser und auslösender Benutzer",
 	"runs.f.times":      "Zeitpunkte, Status, Datenmengen und Kennzahlen",

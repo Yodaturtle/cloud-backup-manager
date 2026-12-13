@@ -121,6 +121,11 @@ func (e *Engine) Start(ctx context.Context) {
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
+		e.backfillReports(ctx)
+	}()
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
 		t := time.NewTicker(5 * time.Second)
 		defer t.Stop()
 		for {
@@ -323,6 +328,12 @@ func (e *Engine) execute(ctx context.Context, r *Run, ar *activeRun) {
 	if x.track == nil {
 		x.track = &tracker{}
 	}
+	// The report is written once the run has its final state and events.
+	defer func() {
+		if err := e.WriteReport(context.WithoutCancel(ctx), r.ID); err != nil {
+			e.log.Warn("backup report not written", "run", r.ID, "error", err)
+		}
+	}()
 	err := x.do(ctx)
 	bg := context.WithoutCancel(ctx)
 	if x.client != nil {

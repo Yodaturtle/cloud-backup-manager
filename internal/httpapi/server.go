@@ -207,6 +207,8 @@ func New(d Deps) http.Handler {
 	api.Handle("GET /api/v1/jobs/{id}/restore-points", a.authed(viewer, a.jobRestorePoints))
 	api.Handle("GET /api/v1/runs", a.authed(viewer, a.runList))
 	api.Handle("GET /api/v1/runs/{id}", a.authed(viewer, a.runGet))
+	api.Handle("GET /api/v1/reports", a.authed(viewer, a.reportList))
+	api.Handle("GET /api/v1/reports/{id}", a.authed(viewer, a.reportGet))
 	api.Handle("POST /api/v1/runs/{id}/cancel", a.authed(operator, a.runCancel))
 	api.Handle("PATCH /api/v1/restore-points/{id}", a.authed(admin, a.restorePointUpdate))
 	api.Handle("GET /api/v1/restore-points", a.authed(viewer, a.pointList))

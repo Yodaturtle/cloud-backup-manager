@@ -159,6 +159,12 @@ var textsEN = map[string]string{
 	"servers.deletion":      "Deleted by administrators; credentials and jobs are removed with the server.",
 	"servers.access.others": "Operators and viewers (without credentials)",
 
+	"reports.title":     "Backup reports",
+	"reports.f.sources": "Sources of the job at the time of the run (paths, Docker stacks)",
+	"reports.purpose":   "Long-term evidence of the backups, independent of restore points.",
+	"reports.origin":    "Copy of the run when it ends",
+	"reports.deletion":  "Daily cleanup after the period; kept when the run, restore point or job is deleted.",
+	"item.reports":      "Backup reports",
 	"runs.title":        "Backup runs and run logs",
 	"runs.f.trigger":    "Trigger and triggering user",
 	"runs.f.times":      "Times, status, data volumes and metrics",

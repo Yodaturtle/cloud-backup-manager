@@ -21,6 +21,7 @@ import { ForcePasswordChange } from "./pages/ForcePasswordChange";
 import { LoginPage } from "./pages/Login";
 import { AuthDonePage } from "./pages/AuthDone";
 import { LoggedOutPage } from "./pages/LoggedOut";
+import { ReportsPage } from "./pages/Reports";
 import { NotFoundPage } from "./pages/NotFound";
 import { ServerDetailPage } from "./pages/ServerDetail";
 import { ServersPage } from "./pages/Servers";
@@ -68,6 +69,7 @@ function Gate() {
           <Route path="jobs/:id" element={<JobDetailPage />} />
           <Route path="jobs/:id/edit" element={isAdmin ? <JobWizardPage /> : <Navigate to="/jobs" replace />} />
           <Route path="runs/:id" element={<RunDetailPage />} />
+          <Route path="reports" element={<ReportsPage />} />
           <Route path="restore-points" element={<RestorePointsPage />} />
           <Route path="restore-points/:id" element={<RestorePointDetailPage />} />
           <Route path="repository" element={<RepositoryPage />} />

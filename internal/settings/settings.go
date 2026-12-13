@@ -89,6 +89,7 @@ type Retention struct {
 	DirectoryCacheDays int `json:"directory_cache_days"`
 	ApplicationLogDays int `json:"application_log_days"`
 	MailLogDays        int `json:"mail_log_days"`
+	ReportDays         int `json:"report_days"`
 	ExportHours        int `json:"export_hours"`
 }
 
@@ -357,7 +358,7 @@ func Defaults(defaultTimezone string) All {
 		Security: Security{TrustedProxies: []string{}, OutboundAllow: []string{}, PrivilegedIdleMinutes: 60, PrivilegedAbsoluteMinutes: 240},
 		Storage: Storage{WarningFreePercent: 15, CriticalFreePercent: 5, RepositoryEncryptionDefault: true,
 			VerifyIntervalDays: 30},
-		Retention: Retention{AuditDays: 365, RunHistoryDays: 90, RestoreHistoryDays: 90, NotificationDays: 90,
+		Retention: Retention{ReportDays: 730, AuditDays: 365, RunHistoryDays: 90, RestoreHistoryDays: 90, NotificationDays: 90,
 			DeletedPointDays: 90, DirectoryCacheDays: 90, ApplicationLogDays: 90, MailLogDays: 90, ExportHours: 24},
 		Notifications: Notifications{Recipients: []string{}, Events: defaultEvents(), SendRecovery: true},
 		Mail: Mail{Mode: "off", Transport: "smtp", SMTPPort: 587, SMTPEncryption: "starttls", AccountType: "organizations",
@@ -807,7 +808,7 @@ func validate(section string, a *All, cfg config.Config) error {
 		for name, v := range map[string]int{"audit_days": x.AuditDays, "run_history_days": x.RunHistoryDays,
 			"restore_history_days": x.RestoreHistoryDays, "notification_days": x.NotificationDays,
 			"deleted_point_days": x.DeletedPointDays, "directory_cache_days": x.DirectoryCacheDays,
-			"application_log_days": x.ApplicationLogDays, "mail_log_days": x.MailLogDays} {
+			"application_log_days": x.ApplicationLogDays, "mail_log_days": x.MailLogDays, "report_days": x.ReportDays} {
 			rng(name, v, 0, 3650)
 		}
 		rng("export_hours", x.ExportHours, 0, 24*365)

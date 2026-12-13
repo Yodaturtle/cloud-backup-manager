@@ -1,7 +1,7 @@
 {
   "name": "cloud-backup-manager-web",
   "private": true,
-  "version": "0.24.0",
+  "version": "0.25.0",
   "type": "module",
   "scripts": {
     "dev": "vite",

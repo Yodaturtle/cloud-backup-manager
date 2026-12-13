@@ -280,6 +280,7 @@ export function SettingsPage() {
                     {days("application_log_days", t("retention.application_log"), 90)}
                     {days("mail_log_days", t("retention.mail_log"), 90)}
                     <h3 className="form-group-title">{t("retention.group.history")}</h3>
+                    {days("report_days", t("retention.reports"), 730, t("retention.reports_hint"))}
                     {days("run_history_days", t("retention.run_history"), 90, t("retention.run_history_hint"))}
                     {days("restore_history_days", t("retention.restore_history"), 90)}
                     {days("notification_days", t("retention.notification"), 90)}

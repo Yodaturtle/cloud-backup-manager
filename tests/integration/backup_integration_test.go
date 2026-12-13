@@ -156,6 +156,25 @@ func TestBackupEndToEnd(t *testing.T) {
 	if len(rps) != 2 || !(rps[0].ID == waitRun(t, eng, r3.ID).RestorePointID || rps[1].ID == waitRun(t, eng, r3.ID).RestorePointID) {
 		t.Fatalf("retention: %+v", rps)
 	}
+	// Every finished run has a report; it stays when its restore point
+	// (run 2, removed by retention) and the run itself are gone.
+	var reports []*engine.Report
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		if reports, _ = eng.Store().Reports(ctx, engine.ReportFilter{JobID: job.ID}); len(reports) == 3 {
+			break
+		}
+	}
+	if len(reports) != 3 || reports[2].RunID != r1.ID || reports[1].RunID != r2.ID || reports[1].TransferType != "incremental" {
+		t.Fatalf("reports: %+v", reports)
+	}
+	db.Exec(`DELETE FROM backup_runs WHERE id = ?`, r2.ID)
+	rep, err := eng.Store().Report(ctx, reports[1].ID)
+	if err != nil || rep.Data == nil || rep.Data.Run == nil || len(rep.Data.Run.Events) == 0 || len(rep.Data.Sources) == 0 || rep.ChangedFiles != 1 {
+		t.Fatalf("report detail: %+v %v", rep, err)
+	}
+	if l, _ := eng.Store().Reports(ctx, engine.ReportFilter{JobID: job.ID, Status: "failed"}); len(l) != 0 {
+		t.Fatalf("status filter: %+v", l)
+	}
 	// Chain view: the oldest point is the full backup with
 	// the full stored size; the newer point only stores its changes.
 	if rps[1].BackupType != engine.BackupTypeFull || rps[0].BackupType != engine.BackupTypeIncremental ||

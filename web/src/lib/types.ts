@@ -742,6 +742,7 @@ export interface ExportInfo {
 export interface RetentionSettings {
   audit_days: number;
   run_history_days: number;
+  report_days: number;
   restore_history_days: number;
   notification_days: number;
   deleted_point_days: number;
@@ -905,4 +906,32 @@ export interface SsoCandidate {
   role: Role;
   status: "new" | "link" | "exists";
   user_id?: string;
+}
+
+/** Snapshot of a finished run with its own retention. */
+export interface BackupReport {
+  id: string;
+  run_id: string;
+  job_id: string;
+  job_name: string;
+  server_id: string;
+  server_name: string;
+  status: string;
+  trigger: string;
+  requested_by: string;
+  started_at: string | null;
+  finished_at: string;
+  duration_seconds: number;
+  transfer_type: string;
+  logical_bytes: number;
+  transferred_bytes: number;
+  new_object_bytes: number;
+  file_count: number;
+  changed_file_count: number;
+  warning_count: number;
+  error_code: string;
+  message: string;
+  restore_point_id: string;
+  created_at: string;
+  data?: { run: Run | null; sources: { type: string; path: string; critical: boolean; origin?: string }[]; stacks: string[] };
 }

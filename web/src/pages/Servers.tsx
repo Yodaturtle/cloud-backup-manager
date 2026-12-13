@@ -9,12 +9,14 @@ import { sameOr, usePolling } from "../lib/live";
 import { useUser } from "../lib/session";
 import { ActionBar } from "../components/Overflow";
 import type { Server } from "../lib/types";
+import { HelperBulkDialog, helperTargets } from "../components/HelperBulk";
 
 export function ServersPage() {
   const { t, tryT } = useI18n();
   const { isAdmin, isOperator } = useUser();
   const toast = useToast();
   const [checking, setChecking] = useState(false);
+  const [bulk, setBulk] = useState<Server[] | null>(null);
   const navigate = useNavigate();
   const [items, setItems] = useState<Server[] | null>(null);
   const [params, setParams] = useSearchParams();
@@ -57,6 +59,8 @@ export function ServersPage() {
         actions={<ActionBar label={t("nav.servers")} actions={[
           isOperator && !!items?.length && { key: "check", label: t("servers.check_all"), onClick: checkAll, busy: checking,
             disabled: items.some((s) => s.operation?.kind === "check") },
+          isAdmin && !!items && helperTargets(items).length > 0 && { key: "helpers", label: t("helper.bulk.action_all", { n: helperTargets(items).length }),
+            onClick: () => setBulk(helperTargets(items)), disabled: items.some((s) => s.operation) },
           isAdmin && { key: "add", label: t("servers.add"), to: "/servers/new", variant: "primary" },
         ]} />} />
       <div className="filters">
@@ -103,6 +107,7 @@ export function ServersPage() {
           </table>
         </div>
       )}
+      {bulk && <HelperBulkDialog servers={bulk} onClose={() => { setBulk(null); load(); }} onChanged={load} />}
     </>
   );
 }

@@ -105,6 +105,7 @@ export function JobDetailPage() {
         actions={<ActionBar label={job.name} actions={[
           isOperator && { key: "run", label: t("jobs.run_now"), variant: "primary", disabled: !job.enabled || !!job.active_run_id, onClick: () => setDialog("run") },
           !!job.active_run_id && { key: "active", label: t("jobs.show_active"), to: `/runs/${job.active_run_id}`, priority: 2 },
+          { key: "reports", label: t("reports.of_job"), to: `/reports?job=${job.id}`, priority: 0 },
           isAdmin && job.restore_point_count > 0 && { key: "test", label: t("restore.test_action"), busy, title: t("restore.test_help"),
             onClick: () => act(async () => {
               const r = await api.post<{ id: string }>(`/api/v1/jobs/${job.id}/test-restore`, {});

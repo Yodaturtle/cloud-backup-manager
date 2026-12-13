@@ -79,6 +79,8 @@ def confirm_step_up(page):
 def toolbar_action(page, name):
     """Clicks an action of the form toolbar, also from its "…" menu."""
     bar = page.locator(".form-toolbar .action-bar")
+    # The bar settles after a layout change (e.g. a new window size).
+    page.wait_for_timeout(500)
     btn = bar.get_by_role("button", name=name, exact=True)
     if btn.count() and btn.first.is_visible():
         btn.first.click()
@@ -688,6 +690,54 @@ with sync_playwright() as p:
     expect(page.get_by_role("heading", name="Übersicht")).to_be_visible(timeout=10000)
     page.get_by_role("link", name="Server", exact=True).click()
     expect(page.get_by_text("Admin aktiv")).to_have_count(0)
+
+    # Update all remote helpers: without admin rights each server asks
+    # for them in the dialog.
+    db_path = os.environ.get("CBM_E2E_DB")
+    if db_path:
+        import sqlite3
+        con = sqlite3.connect(db_path, timeout=10)
+        con.execute("UPDATE servers SET helper_status = 'update_available' WHERE helper_status = 'current'")
+        con.execute("UPDATE servers SET helper_status = 'not_installed' WHERE helper_status <> 'update_available'")
+        con.commit()
+        n = con.execute("SELECT COUNT(*) FROM servers WHERE helper_status = 'update_available'").fetchone()[0]
+        con.close()
+        page.reload()
+        bar = page.locator(".page-header .action-bar")
+        expect(bar.locator(".action-measure button", has_text=f"Alle Helper aktualisieren ({n})")).to_have_count(1, timeout=20000)
+        page.wait_for_timeout(500)
+        button = bar.get_by_role("button", name=f"Alle Helper aktualisieren ({n})")
+        if button.count() and button.is_visible():
+            button.click()
+        else:
+            bar.locator(".menu .action-more").click()
+            page.get_by_role("menuitem", name=f"Alle Helper aktualisieren ({n})").click()
+        dlg = page.get_by_role("dialog", name="Remote-Helper aktualisieren")
+        dlg.get_by_role("button", name=f"Starten ({n})").click()
+        for _ in range(n):
+            form = dlg.locator(".bulk-priv")
+            expect(form).to_be_visible(timeout=30000)
+            shot(page, "15b-helper-bulk")
+            form.get_by_label(re.compile("sudo-Passwort von")).fill("sudo-Word-1")
+            form.get_by_role("button", name="Adminrechte anfordern").click()
+            expect(form).to_have_count(0, timeout=90000)
+        expect(dlg.get_by_text(f"{n} aktualisiert, 0 fehlgeschlagen, 0 übersprungen.")).to_be_visible(timeout=180000)
+        dlg.get_by_role("button", name="Schließen").last.click()
+
+    # Backup reports: one per finished run, downloadable.
+    page.goto(BASE + "/reports")
+    expect(page.locator("table tbody tr").first).to_be_visible(timeout=10000)
+    page.locator("table tbody tr").first.click()
+    dlg = page.get_by_role("dialog", name=re.compile("Backup-Bericht: "))
+    expect(dlg.locator(".timeline li").first).to_be_visible(timeout=10000)
+    shot(page, "15c-report")
+    with page.expect_download() as dl:
+        dlg.get_by_role("button", name="Herunterladen (HTML)").click()
+    assert dl.value.suggested_filename.startswith("backup-report-"), dl.value.suggested_filename
+    dlg.get_by_role("button", name="Schließen").last.click()
+    with page.expect_download() as dl:
+        page.get_by_role("button", name="Übersicht exportieren").click()
+    assert "summary" in dl.value.suggested_filename
 
     # Light theme and English.
     page.get_by_role("link", name=re.compile("Test Admin")).click()
